@@ -177,6 +177,7 @@ config PCIE_INTEL_GW
 	bool "Intel Gateway PCIe controller "
 	depends on OF && (X86 || MIPS || COMPILE_TEST)
 	depends on PCI_MSI
+	select MFD_SYSCON
 	select PCIE_DW_HOST
 	help
 	  Say 'Y' here to enable PCIe Host controller support on Intel

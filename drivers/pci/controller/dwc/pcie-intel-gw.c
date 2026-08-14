@@ -9,11 +9,13 @@
 #include <linux/clk.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/mod_devicetable.h>
 #include <linux/pci_regs.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/regmap.h>
 #include <linux/reset.h>
 
 #include "../../pci.h"
@@ -48,13 +50,22 @@
 #define PCIE_APP_IRN_MSG_LTR		BIT(18)
 #define PCIE_APP_IRN_SYS_ERR_RC		BIT(29)
 
+#define PCIE_APP_IRN_INTX \
+	(PCIE_APP_IRN_INTA | PCIE_APP_IRN_INTB | \
+	PCIE_APP_IRN_INTC | PCIE_APP_IRN_INTD)
+
 #define PCIE_APP_IRN_INT \
 	(PCIE_APP_IRN_AER_REPORT | PCIE_APP_IRN_PME | \
 	PCIE_APP_IRN_RX_VDM_MSG | PCIE_APP_IRN_SYS_ERR_RC | \
 	PCIE_APP_IRN_PM_TO_ACK | PCIE_APP_IRN_MSG_LTR | \
 	PCIE_APP_IRN_BW_MGT | PCIE_APP_IRN_LINK_AUTO_BW_STAT | \
-	PCIE_APP_IRN_INTA | PCIE_APP_IRN_INTB | \
-	PCIE_APP_IRN_INTC | PCIE_APP_IRN_INTD)
+	PCIE_APP_IRN_INTX)
+
+/* xRX500 decodes its 8 MiB config window with only three bits of bus number */
+#define PCIE_XRX500_CFG_BUS(x)		(((x) & 0x7) << 20)
+#define PCIE_XRX500_CFG_DEV(x)		(((x) & 0x1f) << 15)
+#define PCIE_XRX500_CFG_FUNC(x)		(((x) & 0x7) << 12)
+#define PCIE_XRX500_CFG_REG(x)		((x) & 0xfff)
 
 #define RESET_INTERVAL_MS		100
 
@@ -64,12 +75,17 @@
  * @host_ops: DesignWare host bridge hooks for this SoC
  * @irn_mask: Application logic interrupts to unmask once the link is up
  * @core_rst_optional: SoC has no core reset line of its own
+ * @native_ecam: Glue decodes the config window itself, keep generic ECAM away
+ * @needs_endian_syscon: Byte swapping lives outside the controller, "intel,syscon"
+ *			 is not optional here
  */
 struct intel_pcie_soc {
 	const struct dw_pcie_ops	*dw_pcie_ops;
 	const struct dw_pcie_host_ops	*host_ops;
 	u32				irn_mask;
 	bool				core_rst_optional;
+	bool				native_ecam;
+	bool				needs_endian_syscon;
 };
 
 struct intel_pcie {
@@ -81,6 +97,10 @@ struct intel_pcie {
 	struct clk		*core_clk;
 	struct reset_control	*core_rst;
 	struct phy		*phy;
+	struct regmap		*syscon;
+	unsigned int		swap_reg;
+	unsigned int		swap_bit;
+	bool			inbound_swap;
 };
 
 static void pcie_update_bits(void __iomem *base, u32 ofs, u32 mask, u32 val)
@@ -119,6 +139,157 @@ static void pcie_rc_cfg_wr_mask(struct intel_pcie *pcie, u32 ofs,
 				u32 mask, u32 val)
 {
 	pcie_update_bits(pcie->pci.dbi_base, ofs, mask, val);
+}
+
+/*
+ * DBI and configuration registers are accessed without byte swapping: a 32-bit
+ * access returns the register in CPU byte order, so on a big-endian CPU byte and
+ * halfword accesses have to address the bytes of the register in big-endian
+ * order within the 32-bit word. A read-modify-write of the whole word would
+ * work too, but it clears RW1C bits next to the bytes that are written.
+ */
+static void __iomem *intel_pcie_xrx500_addr(void __iomem *addr, size_t size)
+{
+	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
+		return (void __iomem *)((uintptr_t)addr ^ (4 - size));
+
+	return addr;
+}
+
+static u32 intel_pcie_xrx500_read(void __iomem *addr, size_t size)
+{
+	addr = intel_pcie_xrx500_addr(addr, size);
+
+	if (size == 1)
+		return readb(addr);
+	if (size == 2)
+		return readw(addr);
+
+	return readl(addr);
+}
+
+static void intel_pcie_xrx500_write(void __iomem *addr, size_t size, u32 val)
+{
+	addr = intel_pcie_xrx500_addr(addr, size);
+
+	if (size == 1)
+		writeb(val, addr);
+	else if (size == 2)
+		writew(val, addr);
+	else
+		writel(val, addr);
+}
+
+static u32 intel_pcie_xrx500_read_dbi(struct dw_pcie *pci, void __iomem *base,
+				      u32 reg, size_t size)
+{
+	return intel_pcie_xrx500_read(base + reg, size);
+}
+
+static void intel_pcie_xrx500_write_dbi(struct dw_pcie *pci, void __iomem *base,
+					u32 reg, size_t size, u32 val)
+{
+	intel_pcie_xrx500_write(base + reg, size, val);
+}
+
+/* pci_generic_config_read() and write() have the same problem */
+static int intel_pcie_xrx500_rd_conf(struct pci_bus *bus, unsigned int devfn,
+				     int where, int size, u32 *val)
+{
+	void __iomem *addr = bus->ops->map_bus(bus, devfn, where);
+
+	if (!addr) {
+		PCI_SET_ERROR_RESPONSE(val);
+		return PCIBIOS_DEVICE_NOT_FOUND;
+	}
+
+	*val = intel_pcie_xrx500_read(addr, size);
+
+	return PCIBIOS_SUCCESSFUL;
+}
+
+static int intel_pcie_xrx500_wr_conf(struct pci_bus *bus, unsigned int devfn,
+				     int where, int size, u32 val)
+{
+	void __iomem *addr = bus->ops->map_bus(bus, devfn, where);
+
+	if (!addr)
+		return PCIBIOS_DEVICE_NOT_FOUND;
+
+	intel_pcie_xrx500_write(addr, size, val);
+
+	return PCIBIOS_SUCCESSFUL;
+}
+
+static int intel_pcie_xrx500_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
+					 int where, int size, u32 *val)
+{
+	/* RC BAR0 and BAR1 are not usable on this controller. */
+	if ((where & ~0x3) == PCI_BASE_ADDRESS_0 ||
+	    (where & ~0x3) == PCI_BASE_ADDRESS_1) {
+		*val = 0;
+		return PCIBIOS_SUCCESSFUL;
+	}
+
+	return intel_pcie_xrx500_rd_conf(bus, devfn, where, size, val);
+}
+
+static struct pci_ops intel_pcie_xrx500_own_ops = {
+	.map_bus	= dw_pcie_own_conf_map_bus,
+	.read		= intel_pcie_xrx500_rd_own_conf,
+	.write		= intel_pcie_xrx500_wr_conf,
+};
+
+static void __iomem *intel_pcie_xrx500_child_map_bus(struct pci_bus *bus,
+						     unsigned int devfn,
+						     int where)
+{
+	struct dw_pcie_rp *pp = bus->sysdata;
+
+	/* A point-to-point link has exactly one device on it. */
+	if (pci_is_root_bus(bus->parent) && PCI_SLOT(devfn) > 0)
+		return NULL;
+
+	if (!dw_pcie_link_up(to_dw_pcie_from_pp(pp)))
+		return NULL;
+
+	return pp->va_cfg0_base + (PCIE_XRX500_CFG_BUS(bus->number) |
+				   PCIE_XRX500_CFG_DEV(PCI_SLOT(devfn)) |
+				   PCIE_XRX500_CFG_FUNC(PCI_FUNC(devfn)) |
+				   PCIE_XRX500_CFG_REG(where));
+}
+
+/*
+ * This controller decodes the "config" window itself; there is no address
+ * translation unit in the path, which is why the vendor devicetree says
+ * "intel,iatu = <0>". Providing .child_ops at all is what tells
+ * dw_pcie_setup_rc() so: it programs the iATU only when child_ops is still
+ * the DesignWare default. The eight bus numbers the window decodes are also
+ * why the devicetree bus-range must stop at 7 -- bus 8 would alias onto DBI.
+ */
+static struct pci_ops intel_pcie_xrx500_child_ops = {
+	.map_bus	= intel_pcie_xrx500_child_map_bus,
+	.read		= intel_pcie_xrx500_rd_conf,
+	.write		= intel_pcie_xrx500_wr_conf,
+};
+
+/*
+ * The byte swappers of the xRX500 are in the chip-top syscon: one bit for the
+ * outbound data of each root complex, and the next one for the inbound data.
+ * They are for a big-endian CPU. No known board swaps the outbound data.
+ */
+static void intel_pcie_endian_setup(struct intel_pcie *pcie)
+{
+	u32 outbound, inbound;
+
+	if (!pcie->syscon)
+		return;
+
+	outbound = BIT(pcie->swap_bit);
+	inbound = BIT(pcie->swap_bit + 1);
+
+	regmap_update_bits(pcie->syscon, pcie->swap_reg, outbound | inbound,
+			   pcie->inbound_swap ? inbound : 0);
 }
 
 static void intel_pcie_ltssm_enable(struct intel_pcie *pcie)
@@ -267,6 +438,25 @@ static int intel_pcie_get_resources(struct platform_device *pdev)
 		return ret;
 	}
 
+	if (pcie->soc->needs_endian_syscon) {
+		unsigned int args[2];
+
+		pcie->syscon = syscon_regmap_lookup_by_phandle_args(dev->of_node,
+								    "intel,syscon",
+								    ARRAY_SIZE(args),
+								    args);
+		if (IS_ERR(pcie->syscon))
+			return dev_err_probe(dev, PTR_ERR(pcie->syscon),
+					     "failed to get the syscon\n");
+		if (args[1] > 30)
+			return dev_err_probe(dev, -EINVAL, "invalid swap bit\n");
+
+		pcie->swap_reg = args[0];
+		pcie->swap_bit = args[1];
+		pcie->inbound_swap = IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) &&
+			!device_property_read_bool(dev, "intel,no-inbound-swap");
+	}
+
 	return 0;
 }
 
@@ -317,6 +507,17 @@ static int intel_pcie_host_setup(struct intel_pcie *pcie)
 {
 	int ret;
 	struct dw_pcie *pci = &pcie->pci;
+
+	/*
+	 * Configure the chiptop byte swappers before anything else touches the
+	 * controller: they sit in the path the DBI and configuration windows
+	 * ride on, and the syscon block they live in is reachable while the
+	 * core is still in reset and its clock still gated. The vendor BSP
+	 * does this once in probe and never again, so its setting does not
+	 * survive a suspend/resume cycle; doing it here covers ->init and
+	 * intel_pcie_resume_noirq() alike.
+	 */
+	intel_pcie_endian_setup(pcie);
 
 	intel_pcie_core_rst_assert(pcie);
 	intel_pcie_device_rst_assert(pcie);
@@ -407,10 +608,63 @@ static const struct dw_pcie_host_ops intel_pcie_dw_ops = {
 	.init = intel_pcie_rc_init,
 };
 
+/*
+ * The MSI receiver of DesignWare is not there on this family. MSI needs the
+ * separate controller which "msi-parent" points to, without it there is only
+ * INTx: INTA-D reach the GIC over their own lines.
+ */
+static int intel_pcie_xrx500_msi_init(struct dw_pcie_rp *pp)
+{
+	return 0;
+}
+
+static int intel_pcie_xrx500_rc_init(struct dw_pcie_rp *pp)
+{
+	pp->bridge->ops = &intel_pcie_xrx500_own_ops;
+	pp->bridge->child_ops = &intel_pcie_xrx500_child_ops;
+
+	return intel_pcie_rc_init(pp);
+}
+
+static const struct dw_pcie_ops intel_pcie_xrx500_ops = {
+	.start_link	= intel_pcie_start_link,
+	.read_dbi	= intel_pcie_xrx500_read_dbi,
+	.write_dbi	= intel_pcie_xrx500_write_dbi,
+};
+
+static const struct dw_pcie_host_ops intel_pcie_xrx500_dw_ops = {
+	.init = intel_pcie_xrx500_rc_init,
+	.msi_init = intel_pcie_xrx500_msi_init,
+};
+
 static const struct intel_pcie_soc lgm_pcie_soc = {
 	.dw_pcie_ops		= &intel_pcie_ops,
 	.host_ops		= &intel_pcie_dw_ops,
 	.irn_mask		= PCIE_APP_IRN_INT,
+};
+
+static const struct intel_pcie_soc xrx500_pcie_soc = {
+	.dw_pcie_ops		= &intel_pcie_xrx500_ops,
+	.host_ops		= &intel_pcie_xrx500_dw_ops,
+	/* Unmask the INTx sources and nothing else. */
+	.irn_mask		= PCIE_APP_IRN_INTX,
+	/*
+	 * No core reset of its own: the controller leaves reset with the block
+	 * it sits in, and the vendor devicetree describes no "resets" here.
+	 */
+	.core_rst_optional	= true,
+	/*
+	 * The controller decodes the "config" window itself; it is not
+	 * ECAM-shaped, so the bus number is masked to three bits and
+	 * bus-range stops at 7.
+	 */
+	.native_ecam		= true,
+	/*
+	 * Byte swapping for this SoC is in the chiptop syscon rather than in
+	 * the controller, so an absent regmap is not a missing nicety, it is a
+	 * datapath left in an unknown endianness. See intel_pcie_get_resources().
+	 */
+	.needs_endian_syscon	= true,
 };
 
 static int intel_pcie_probe(struct platform_device *pdev)
@@ -446,6 +700,7 @@ static int intel_pcie_probe(struct platform_device *pdev)
 
 	pci->ops = pcie->soc->dw_pcie_ops;
 	pp->ops = pcie->soc->host_ops;
+	pp->native_ecam = pcie->soc->native_ecam;
 
 	/*
 	 * If the 'atu' region is not available in the devicetree, use the
@@ -470,7 +725,9 @@ static int intel_pcie_probe(struct platform_device *pdev)
 
 		pci->atu_size = SZ_4K;
 		pci->atu_phys_addr = res->start + 0xC0000;
-		dev_warn(dev, "ATU region not specified in DT. Using default offset\n");
+		/* The xRX500 has no ATU which the device tree could describe */
+		if (!pcie->soc->native_ecam)
+			dev_warn(dev, "ATU region not specified in DT. Using default offset\n");
 	}
 
 	ret = dw_pcie_host_init(pp);
@@ -489,6 +746,7 @@ static const struct dev_pm_ops intel_pcie_pm_ops = {
 
 static const struct of_device_id of_intel_pcie_match[] = {
 	{ .compatible = "intel,lgm-pcie", .data = &lgm_pcie_soc },
+	{ .compatible = "intel,grx500-pcie", .data = &xrx500_pcie_soc },
 	{}
 };
 
