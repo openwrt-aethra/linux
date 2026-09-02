@@ -279,7 +279,8 @@ static void sso_led_brightness_set(struct led_classdev *led_cdev,
 	if (desc->hw_blink && !val && desc->blinking) {
 		desc->blinking = 0;
 		regmap_update_bits(priv->mmap, SSO_CON2, BIT(desc->pin), 0);
-	} else if (desc->hw_blink && val && !desc->blinking) {
+	} else if (desc->hw_blink && val && !desc->blinking &&
+		   !test_bit(LED_BLINK_SW, &led_cdev->work_flags)) {
 		desc->blinking = 1;
 		regmap_update_bits(priv->mmap, SSO_CON2, BIT(desc->pin),
 				   1 << desc->pin);
@@ -331,13 +332,35 @@ sso_led_blink_set(struct led_classdev *led_cdev, unsigned long *delay_on,
 		  unsigned long *delay_off)
 {
 	struct sso_led_priv *priv;
+	unsigned long on = *delay_on, off = *delay_off;
 	struct sso_led *led;
+	bool other_rate;
 	int freq_idx;
 
 	led = cdev_to_sso_led_data(led_cdev);
 	priv = led->priv;
-	freq_idx = delay_to_freq_idx(led, delay_on, delay_off);
+	freq_idx = delay_to_freq_idx(led, &on, &off);
 
+	/* Rank 0 also stands for all slower rates, which have to match */
+	other_rate = freq_idx || ((*delay_on || *delay_off) &&
+				  (*delay_on != on || *delay_off != off));
+
+	/*
+	 * Leave two cases to the software timer. Pins 0..23 share one rate,
+	 * which sso_led_freq_set() does not write. And the engine blinks
+	 * between dark and the current duty: an LED which is off has nothing
+	 * to blink, and with a duty of 0 the pin is not handed to the engine.
+	 */
+	if ((other_rate && sso_led_pin_to_group(led->desc.pin) == LED_GRP0_0_23) ||
+	    !led->desc.brightness ||
+	    !sso_led_duty(led, led->desc.brightness)) {
+		regmap_update_bits(priv->mmap, SSO_CON2, BIT(led->desc.pin), 0);
+		led->desc.blinking = 0;
+		return 1;
+	}
+
+	*delay_on = on;
+	*delay_off = off;
 	sso_led_freq_set(priv, led->desc.pin, freq_idx);
 	regmap_update_bits(priv->mmap, SSO_CON2, BIT(led->desc.pin),
 			   1 << led->desc.pin);
@@ -345,7 +368,7 @@ sso_led_blink_set(struct led_classdev *led_cdev, unsigned long *delay_on,
 	led->desc.blink_rate = priv->freq[freq_idx];
 	led->desc.blinking = 1;
 
-	return 1;
+	return 0;
 }
 
 static void sso_led_hw_cfg(struct sso_led_priv *priv, struct sso_led *led)
