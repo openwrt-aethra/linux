@@ -195,8 +195,9 @@ static void sso_led_freq_set(struct sso_led_priv *priv, u32 pin, int freq_idx)
 	u32 low, high, val;
 	unsigned int group;
 
+	/* Rank 0 is the rate of rank 1, the one a pin blinks at after reset */
 	if (!freq_idx)
-		return;
+		freq_idx = 1;
 
 	group = sso_led_pin_to_group(pin);
 	freq_src = sso_led_get_freq_src(freq_idx);
@@ -426,7 +427,8 @@ static void sso_init_freq(struct sso_led_priv *priv)
 {
 	int i;
 
-	priv->freq[0] = 0;
+	/* Rank 0 is the default rate, the same as rank 1 */
+	priv->freq[0] = priv->fpid_clkrate / freq_div_tbl[0];
 	for (i = 1; i < MAX_FREQ_RANK; i++) {
 		if (i < MAX_FPID_FREQ_RANK) {
 			priv->freq[i] = priv->fpid_clkrate / freq_div_tbl[i - 1];
