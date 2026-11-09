@@ -72,7 +72,7 @@ static int __gic_with_next_online_cpu(int prev)
 	unsigned int cpu;
 
 	/* Release the redirect/other region lock to the previous CPU, if any. */
-	if (prev >= 0)
+	if (prev >= 0 && mips_cm_present())
 		mips_cm_unlock_other();
 
 	/* Discover the next online CPU */
@@ -83,7 +83,8 @@ static int __gic_with_next_online_cpu(int prev)
 		return cpu;
 
 	/* Lock access to redirect/other region to the next CPU */
-	mips_cm_lock_other_cpu(cpu, CM_GCR_Cx_OTHER_BLOCK_LOCAL);
+	if (mips_cm_present())
+		mips_cm_lock_other_cpu(cpu, CM_GCR_Cx_OTHER_BLOCK_LOCAL);
 
 	return cpu;
 }
@@ -526,9 +527,6 @@ static void gic_mask_local_irq_all_vpes(struct irq_data *d)
 	struct gic_all_vpes_chip_data *cd;
 	int intr, cpu;
 
-	if (!mips_cps_multicluster_cpus())
-		return;
-
 	intr = GIC_HWIRQ_TO_LOCAL(d->hwirq);
 	cd = irq_data_get_irq_chip_data(d);
 	cd->mask = false;
@@ -541,9 +539,6 @@ static void gic_unmask_local_irq_all_vpes(struct irq_data *d)
 {
 	struct gic_all_vpes_chip_data *cd;
 	int intr, cpu;
-
-	if (!mips_cps_multicluster_cpus())
-		return;
 
 	intr = GIC_HWIRQ_TO_LOCAL(d->hwirq);
 	cd = irq_data_get_irq_chip_data(d);
@@ -712,10 +707,8 @@ static int gic_irq_domain_map(struct irq_domain *d, unsigned int virq,
 	if (!gic_local_irq_is_routable(intr))
 		return -EPERM;
 
-	if (mips_cps_multicluster_cpus()) {
-		for_each_online_cpu_gic(cpu, &gic_lock)
-			write_gic_vo_map(mips_gic_vx_map_reg(intr), map);
-	}
+	for_each_online_cpu_gic(cpu, &gic_lock)
+		write_gic_vo_map(mips_gic_vx_map_reg(intr), map);
 
 	return 0;
 }
