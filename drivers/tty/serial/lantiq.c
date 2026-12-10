@@ -330,7 +330,8 @@ lqasc_startup(struct uart_port *port)
 	int retval;
 	unsigned long flags;
 
-	if (!IS_ERR(ltq_port->clk))
+	/* lqasc_console_setup() holds the clock of the console port */
+	if (!uart_console(port) && !IS_ERR(ltq_port->clk))
 		clk_prepare_enable(ltq_port->clk);
 	port->uartclk = clk_get_rate(ltq_port->freqclk);
 
@@ -372,6 +373,14 @@ lqasc_shutdown(struct uart_port *port)
 	unsigned long flags;
 
 	ltq_port->soc->free_irq(port);
+
+	/*
+	 * The console keeps using the port after the last user closed it:
+	 * leave it enabled, or the next console write busy-waits forever for
+	 * room in a disabled TX FIFO.
+	 */
+	if (uart_console(port))
+		return;
 
 	spin_lock_irqsave(&ltq_port->lock, flags);
 	__raw_writel(0, port->membase + LTQ_ASC_CON);
