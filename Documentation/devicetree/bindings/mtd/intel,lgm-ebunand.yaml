@@ -8,13 +8,28 @@ title: Intel LGM SoC NAND Controller
 
 allOf:
   - $ref: nand-controller.yaml
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: intel,lgm-ebunand
+    then:
+      required:
+        - dmas
+        - dma-names
+    else:
+      properties:
+        dmas: false
+        dma-names: false
 
 maintainers:
   - Ramuthevar Vadivel Murugan <vadivel.muruganx.ramuthevar@linux.intel.com>
 
 properties:
   compatible:
-    const: intel,lgm-ebunand
+    enum:
+      - intel,lgm-ebunand
+      - intel,grx500-ebunand
 
   reg:
     maxItems: 6
@@ -55,8 +70,6 @@ required:
   - reg
   - reg-names
   - clocks
-  - dmas
-  - dma-names
 
 unevaluatedProperties: false
 
@@ -81,6 +94,32 @@ examples:
         nand@0 {
             reg = <0>;
             nand-ecc-mode = "hw";
+        };
+    };
+
+  - |
+    /* GRX500: without DMA, the ECC is not done by the controller */
+    nand-controller@16f00000 {
+        compatible = "intel,grx500-ebunand";
+        reg = <0x16f00000 0x100>,
+              <0x17000000 0x300>,
+              <0x17400000 0x8000>,
+              <0x17c00000 0x1000>,
+              <0x17400000 0x4>,
+              <0x17c00000 0x4>;
+        reg-names = "ebunand", "hsnand", "nand_cs0", "nand_cs1",
+                    "addr_sel0", "addr_sel1";
+        clocks = <&cgu 3>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        nand@1 {
+            reg = <1>;
+            label = "nand";
+            nand-ecc-mode = "soft";
+            nand-ecc-algo = "bch";
+            nand-ecc-strength = <4>;
+            nand-ecc-step-size = <512>;
         };
     };
 
