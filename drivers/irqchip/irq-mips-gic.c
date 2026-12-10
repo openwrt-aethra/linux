@@ -47,6 +47,7 @@
 #define GIC_HWIRQ_TO_SHARED(x)	((x) - GIC_SHARED_HWIRQ_BASE)
 
 void __iomem *mips_gic_base;
+phys_addr_t mips_gic_base_phys;
 
 static DEFINE_PER_CPU_READ_MOSTLY(unsigned long[GIC_MAX_LONGS], pcpu_masks);
 
@@ -964,6 +965,7 @@ static int __init gic_of_init(struct device_node *node,
 		pr_err("Failed to ioremap gic_base\n");
 		return -ENOMEM;
 	}
+	mips_gic_base_phys = gic_base;
 
 	gicconfig = read_gic_config();
 	gic_shared_intrs = FIELD_GET(GIC_CONFIG_NUMINTERRUPTS, gicconfig);

@@ -15,6 +15,7 @@
 
 /* The base address of the GIC registers */
 extern void __iomem *mips_gic_base;
+extern phys_addr_t mips_gic_base_phys;
 
 /* Offsets from the GIC base address to various control blocks */
 #define MIPS_GIC_SHARED_OFS	0x00000
