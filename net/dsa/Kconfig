@@ -81,6 +81,14 @@ config NET_DSA_TAG_GSWIP
 	  Say Y or M if you want to enable support for tagging frames for the
 	  Lantiq / Intel GSWIP switches.
 
+config NET_DSA_TAG_GSWIP3
+	tristate "Tag driver for Intel GSWIP 3.0 switches"
+	help
+	  Say Y or M if you want to enable support for tagging frames with the
+	  PMAC header of the Intel GSWIP 3.0 switches found in the GRX350 and
+	  GRX550 SoCs. The header tells the CPU the port a frame came from and
+	  the switch the port a frame has to go to.
+
 config NET_DSA_TAG_DSA_COMMON
 	tristate
 
