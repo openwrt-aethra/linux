@@ -228,9 +228,9 @@ config PINCTRL_EP93XX
 	select MFD_SYSCON
 
 config PINCTRL_EQUILIBRIUM
-	tristate "Generic pinctrl and GPIO driver for Intel Lightning Mountain SoC"
+	tristate "Generic pinctrl and GPIO driver for Intel Lightning Mountain and GRX500 SoCs"
 	depends on OF && HAS_IOMEM
-	depends on X86 || COMPILE_TEST
+	depends on X86 || MACH_INTEL_GRX500 || COMPILE_TEST
 	select PINMUX
 	select PINCONF
 	select GPIOLIB
