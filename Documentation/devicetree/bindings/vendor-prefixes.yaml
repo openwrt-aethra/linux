@@ -74,6 +74,8 @@ patternProperties:
     description: Aeroflex Gaisler AB
   "^aesop,.*":
     description: AESOP Embedded Forum
+  "^aethra,.*":
+    description: Aethra Telecomunicazioni S.p.A.
   "^airoha,.*":
     description: Airoha
   "^al,.*":
