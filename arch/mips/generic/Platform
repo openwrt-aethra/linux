@@ -10,9 +10,13 @@
 
 # Note: order matters, keep the asm/mach-generic include last.
 cflags-$(CONFIG_MACH_INGENIC_SOC)	+= -I$(srctree)/arch/mips/include/asm/mach-ingenic
+cflags-$(CONFIG_MACH_INTEL_GRX500)	+= -I$(srctree)/arch/mips/include/asm/mach-grx500
 cflags-$(CONFIG_MIPS_GENERIC)	+= -I$(srctree)/arch/mips/include/asm/mach-generic
 
 load-$(CONFIG_MIPS_GENERIC)	+= 0xffffffff80100000
+# Above the firmware of the PHYs which U-Boot leaves running at 0x20300000, and
+# above the memory which the boot loader of AVM keeps for itself
+load-$(CONFIG_MACH_INTEL_GRX500)	:= 0xffffffff80500000
 all-$(CONFIG_MIPS_GENERIC)	+= vmlinux.gz.itb
 
 its-y					:= vmlinux.its.S

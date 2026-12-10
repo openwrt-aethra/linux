@@ -12550,6 +12550,15 @@ S:	Supported
 F:	drivers/infiniband/hw/irdma/
 F:	include/uapi/rdma/irdma-abi.h
 
+INTEL GRX500 MIPS PLATFORM
+M:	rw-r-r-0644 <rw-r-r-0644@proton.me>
+L:	linux-mips@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/mips/intel,grx500.yaml
+F:	arch/mips/boot/dts/intel/
+F:	arch/mips/configs/grx500_defconfig
+F:	arch/mips/include/asm/mach-grx500/
+
 INTEL GPIO DRIVERS
 M:	Andy Shevchenko <andy@kernel.org>
 L:	linux-gpio@vger.kernel.org
