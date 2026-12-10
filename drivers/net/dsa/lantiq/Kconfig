@@ -12,14 +12,16 @@ config NET_DSA_LANTIQ_GSWIP
 	  the xrx200 / VR9 SoC.
 
 config NET_DSA_LANTIQ_GSWIP_GRX500
-	tristate "Intel GRX500 GSWIP-L"
+	tristate "Intel GRX500 GSWIP"
 	depends on HAS_IOMEM
 	depends on MACH_INTEL_GRX500 || COMPILE_TEST
 	select NET_DSA_TAG_GSWIP3
 	select NET_DSA_LANTIQ_COMMON
 	select REGMAP_MMIO
 	help
-	  This enables support for the GSWIP 3.0 LAN switch (GSWIP-L) of the
-	  Intel GRX350 and GRX550 SoCs. The driver also loads the firmware
-	  of the SoC's internal Gigabit PHYs. The connection to the CPU is
-	  provided by the GRX500 Ethernet driver.
+	  This enables support for the GSWIP 3.0 switches of the Intel GRX350
+	  and GRX550 SoCs: the LAN switch (GSWIP-L) and the switch of the
+	  packet acceleration engine (GSWIP-R), which serves the WAN port.
+	  The driver also loads the firmware of the SoC's internal Gigabit
+	  PHYs. The connection to the CPU is provided by the GRX500 Ethernet
+	  driver.

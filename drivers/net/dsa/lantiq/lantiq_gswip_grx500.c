@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Intel GRX350/GRX550 (GRX500 family) GSWIP-L switch driver
+ * Intel GRX350/GRX550 (GRX500 family) GSWIP switch driver
  *
- * The GRX500 SoCs contain two GSWIP 3.0 switches. GSWIP-L connects the
- * internal Gigabit PHYs (and an xMII port) to the SoC through the PMAC on its
- * port 0. GSWIP-R is part of the packet acceleration engine and serves the
- * WAN port; it is not handled here.
+ * The GRX500 SoCs contain two GSWIP 3.0 switches, each connected to the SoC
+ * through the PMAC on its port 0. GSWIP-L connects the internal Gigabit PHYs
+ * of the LAN ports and an xMII port. GSWIP-R, the switch of the packet
+ * acceleration engine, serves the WAN port, logical port 15, whose PHY is on
+ * the MDIO bus of GSWIP-R but gets its firmware through GSWIP-L.
  */
 
 #include <linux/bitfield.h>
@@ -16,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 
@@ -78,6 +80,7 @@
 #define GRX500_GPHY_FW_ALIGN		SZ_16K
 
 #define GRX500_CPU_PORT			0
+#define GRX500_WAN_PORT			15
 
 static const struct gswip_mdio_regs gswip_mdio_regs_grx500 = {
 	.ctrl = 0x04,
@@ -185,6 +188,17 @@ static int grx500_setup(struct dsa_switch *ds)
 		dev_err(priv->dev, "PMAC setup failed: %d\n", err);
 
 	return err;
+}
+
+static void grx500_r_phylink_get_caps(struct dsa_switch *ds, int port,
+				      struct phylink_config *config)
+{
+	if (port == GRX500_CPU_PORT || port == GRX500_WAN_PORT)
+		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+			  config->supported_interfaces);
+
+	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
+		MAC_10 | MAC_100 | MAC_1000;
 }
 
 static void grx500_phylink_get_caps(struct dsa_switch *ds, int port,
@@ -383,6 +397,24 @@ static const struct gswip_hw_info gswip_grx500 = {
 	.tag_protocol = DSA_TAG_PROTO_GSWIP3,
 };
 
+static const struct gswip_hw_info gswip_grx500_r = {
+	.max_ports = 16,
+	.allowed_cpu_ports = BIT(GRX500_CPU_PORT),
+	.mdio_regs = &gswip_mdio_regs_grx500,
+	.mac = {
+		[0 ... 14] = -1,
+		[GRX500_WAN_PORT] = 0,
+	},
+	.cpu_port_pmac = true,
+	.mii_cfg = { [0 ... 15] = -1 },
+	.mii_pcdu = { [0 ... 15] = -1 },
+	.setup = grx500_setup,
+	.phylink_get_caps = grx500_r_phylink_get_caps,
+	.pce_microcode = &gswip3_pce_microcode,
+	.pce_microcode_size = ARRAY_SIZE(gswip3_pce_microcode),
+	.tag_protocol = DSA_TAG_PROTO_GSWIP3,
+};
+
 static int grx500_gswip_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -398,7 +430,7 @@ static int grx500_gswip_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->dev = dev;
-	priv->hw_info = &gswip_grx500;
+	priv->hw_info = device_get_match_data(dev);
 
 	clk = devm_clk_get_optional_enabled(dev, NULL);
 	if (IS_ERR(clk))
@@ -475,7 +507,8 @@ static void grx500_gswip_shutdown(struct platform_device *pdev)
 }
 
 static const struct of_device_id grx500_gswip_of_match[] = {
-	{ .compatible = "intel,grx500-gswip" },
+	{ .compatible = "intel,grx500-gswip", .data = &gswip_grx500 },
+	{ .compatible = "intel,grx500-gswip-r", .data = &gswip_grx500_r },
 	{}
 };
 MODULE_DEVICE_TABLE(of, grx500_gswip_of_match);
@@ -493,5 +526,5 @@ module_platform_driver(grx500_gswip_driver);
 
 MODULE_FIRMWARE("lantiq/grx500_phy11g_a11.bin");
 MODULE_FIRMWARE("lantiq/grx500_phy11g_a21.bin");
-MODULE_DESCRIPTION("Intel GRX500 GSWIP-L switch driver");
+MODULE_DESCRIPTION("Intel GRX500 GSWIP switch driver");
 MODULE_LICENSE("GPL");
