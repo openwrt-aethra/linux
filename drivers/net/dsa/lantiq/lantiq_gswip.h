@@ -15,18 +15,16 @@
 /* GSWIP MDIO Registers */
 #define GSWIP_MDIO_GLOB			0x00
 #define  GSWIP_MDIO_GLOB_ENABLE		BIT(15)
-#define GSWIP_MDIO_CTRL			0x08
 #define  GSWIP_MDIO_CTRL_BUSY		BIT(12)
 #define  GSWIP_MDIO_CTRL_RD		BIT(11)
 #define  GSWIP_MDIO_CTRL_WR		BIT(10)
 #define  GSWIP_MDIO_CTRL_PHYAD_MASK	0x1f
 #define  GSWIP_MDIO_CTRL_PHYAD_SHIFT	5
 #define  GSWIP_MDIO_CTRL_REGAD_MASK	0x1f
-#define GSWIP_MDIO_READ			0x09
-#define GSWIP_MDIO_WRITE		0x0A
-#define GSWIP_MDIO_MDC_CFG0		0x0B
-#define GSWIP_MDIO_MDC_CFG1		0x0C
-#define GSWIP_MDIO_PHYp(p)		(0x15 - (p))
+/* The other MDIO registers and the PHY address (link control) registers
+ * are not at the same place in all GSWIP versions, see struct
+ * gswip_mdio_regs. Their bit fields are the same everywhere.
+ */
 #define  GSWIP_MDIO_PHY_LINK_MASK	0x6000
 #define  GSWIP_MDIO_PHY_LINK_AUTO	0x0000
 #define  GSWIP_MDIO_PHY_LINK_DOWN	0x4000
@@ -252,9 +250,26 @@ struct gswip_pce_microcode {
 	u16 val_0;
 };
 
+/* Register offsets (in 32-bit words) of the MDIO master and of the per-port
+ * PHY address registers, relative to the MDIO register block.
+ */
+struct gswip_mdio_regs {
+	u8 ctrl;
+	u8 read;
+	u8 write;
+	u8 mdc_cfg0;
+	u8 mdc_cfg1;
+	/* PHY address register of port p: phy_base + p * phy_stride */
+	u8 phy_base;
+	s8 phy_stride;
+	/* MDC_CFG1.FREQ value giving a suitable MDC clock */
+	u8 mdc_freq;
+};
+
 struct gswip_hw_info {
 	int max_ports;
 	unsigned int allowed_cpu_ports;
+	const struct gswip_mdio_regs *mdio_regs;
 	s16 mii_cfg[GSWIP_MAX_PORTS];
 	s16 mii_pcdu[GSWIP_MAX_PORTS];
 	bool supports_2500m;
@@ -298,6 +313,14 @@ struct gswip_priv {
 	struct mutex pce_table_lock;
 	u16 version;
 };
+
+static inline unsigned int gswip_mdio_phy_reg(struct gswip_priv *priv,
+					      int port)
+{
+	const struct gswip_mdio_regs *regs = priv->hw_info->mdio_regs;
+
+	return regs->phy_base + port * regs->phy_stride;
+}
 
 int gswip_probe_common(struct gswip_priv *priv, u32 version);
 

@@ -130,10 +130,11 @@ static void gswip_mii_mask_cfg(struct gswip_priv *priv, u32 mask, u32 set,
 static int gswip_mdio_request(struct mii_bus *bus, int addr, int reg, u32 cmd)
 {
 	struct gswip_priv *priv = bus->priv;
+	unsigned int ctrl_reg = priv->hw_info->mdio_regs->ctrl;
 	u32 ctrl;
 	int err;
 
-	regmap_write(priv->mdio, GSWIP_MDIO_CTRL, GSWIP_MDIO_CTRL_BUSY | cmd |
+	regmap_write(priv->mdio, ctrl_reg, GSWIP_MDIO_CTRL_BUSY | cmd |
 		     ((addr & GSWIP_MDIO_CTRL_PHYAD_MASK) << GSWIP_MDIO_CTRL_PHYAD_SHIFT) |
 		     (reg & GSWIP_MDIO_CTRL_REGAD_MASK));
 
@@ -141,7 +142,7 @@ static int gswip_mdio_request(struct mii_bus *bus, int addr, int reg, u32 cmd)
 	 * until it has seen the request
 	 */
 	usleep_range(20, 40);
-	err = regmap_read_poll_timeout(priv->mdio, GSWIP_MDIO_CTRL, ctrl,
+	err = regmap_read_poll_timeout(priv->mdio, ctrl_reg, ctrl,
 				       !(ctrl & GSWIP_MDIO_CTRL_BUSY), 40, 4000);
 	if (err)
 		dev_err(&bus->dev, "waiting for MDIO bus busy timed out\n");
@@ -153,7 +154,7 @@ static int gswip_mdio_wr(struct mii_bus *bus, int addr, int reg, u16 val)
 {
 	struct gswip_priv *priv = bus->priv;
 
-	regmap_write(priv->mdio, GSWIP_MDIO_WRITE, val);
+	regmap_write(priv->mdio, priv->hw_info->mdio_regs->write, val);
 
 	return gswip_mdio_request(bus, addr, reg, GSWIP_MDIO_CTRL_WR);
 }
@@ -168,7 +169,7 @@ static int gswip_mdio_rd(struct mii_bus *bus, int addr, int reg)
 	if (err)
 		return err;
 
-	err = regmap_read(priv->mdio, GSWIP_MDIO_READ, &val);
+	err = regmap_read(priv->mdio, priv->hw_info->mdio_regs->read, &val);
 	if (err)
 		return err;
 
@@ -453,7 +454,7 @@ static int gswip_port_enable(struct dsa_switch *ds, int port,
 		if (phydev)
 			mdio_phy = phydev->mdio.addr & GSWIP_MDIO_PHY_ADDR_MASK;
 
-		regmap_write_bits(priv->mdio, GSWIP_MDIO_PHYp(port),
+		regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 				  GSWIP_MDIO_PHY_ADDR_MASK,
 				  mdio_phy);
 	}
@@ -693,7 +694,7 @@ static int gswip_setup(struct dsa_switch *ds)
 	 * Testing shows that when PHY auto polling is disabled these problems
 	 * go away.
 	 */
-	regmap_write(priv->mdio, GSWIP_MDIO_MDC_CFG0, 0x0);
+	regmap_write(priv->mdio, priv->hw_info->mdio_regs->mdc_cfg0, 0x0);
 
 	/* GSW1xx will wake up the PHYs here, so it makes sense that it happens
 	 * after the auto-polling deactivation above, but before the MDIO bus
@@ -705,8 +706,9 @@ static int gswip_setup(struct dsa_switch *ds)
 			return err;
 	}
 
-	/* Configure the MDIO Clock 2.5 MHz */
-	regmap_write_bits(priv->mdio, GSWIP_MDIO_MDC_CFG1, 0xff, 0x09);
+	/* Configure the MDIO clock */
+	regmap_write_bits(priv->mdio, priv->hw_info->mdio_regs->mdc_cfg1,
+			  0xff, priv->hw_info->mdio_regs->mdc_freq);
 
 	/* bring up the mdio bus */
 	err = gswip_mdio(priv);
@@ -1318,7 +1320,7 @@ static void gswip_port_set_link(struct gswip_priv *priv, int port, bool link)
 	else
 		mdio_phy = GSWIP_MDIO_PHY_LINK_DOWN;
 
-	regmap_write_bits(priv->mdio, GSWIP_MDIO_PHYp(port),
+	regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 			  GSWIP_MDIO_PHY_LINK_MASK, mdio_phy);
 }
 
@@ -1360,7 +1362,7 @@ static void gswip_port_set_speed(struct gswip_priv *priv, int port, int speed,
 		break;
 	}
 
-	regmap_write_bits(priv->mdio, GSWIP_MDIO_PHYp(port),
+	regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 			  GSWIP_MDIO_PHY_SPEED_MASK, mdio_phy);
 	gswip_mii_mask_cfg(priv, GSWIP_MII_CFG_RATE_MASK, mii_cfg, port);
 	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(port),
@@ -1381,7 +1383,7 @@ static void gswip_port_set_duplex(struct gswip_priv *priv, int port, int duplex)
 
 	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(port),
 			  GSWIP_MAC_CTRL_0_FDUP_MASK, mac_ctrl_0);
-	regmap_write_bits(priv->mdio, GSWIP_MDIO_PHYp(port),
+	regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 			  GSWIP_MDIO_PHY_FDUP_MASK, mdio_phy);
 }
 
@@ -1410,7 +1412,7 @@ static void gswip_port_set_pause(struct gswip_priv *priv, int port,
 
 	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(port),
 			  GSWIP_MAC_CTRL_0_FCON_MASK, mac_ctrl_0);
-	regmap_write_bits(priv->mdio, GSWIP_MDIO_PHYp(port),
+	regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 			  GSWIP_MDIO_PHY_FCONTX_MASK | GSWIP_MDIO_PHY_FCONRX_MASK,
 			  mdio_phy);
 }

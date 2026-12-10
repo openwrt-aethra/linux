@@ -29,6 +29,17 @@ struct xway_gphy_match_data {
 	char *ge_firmware_name;
 };
 
+static const struct gswip_mdio_regs gswip_mdio_regs_xrx200 = {
+	.ctrl = 0x08,
+	.read = 0x09,
+	.write = 0x0a,
+	.mdc_cfg0 = 0x0b,
+	.mdc_cfg1 = 0x0c,
+	.phy_base = 0x15,
+	.phy_stride = -1,
+	.mdc_freq = 0x09,	/* 2.5 MHz */
+};
+
 static void gswip_xrx200_phylink_get_caps(struct dsa_switch *ds, int port,
 					  struct phylink_config *config)
 {
@@ -325,7 +336,7 @@ static const struct regmap_config mdio_regmap_config = {
 	.val_bits = 32,
 	.reg_shift = REGMAP_UPSHIFT(2),
 	.val_format_endian = REGMAP_ENDIAN_NATIVE,
-	.max_register = GSWIP_MDIO_PHYp(0),
+	.max_register = 0x15, /* PHY address register of port 0 */
 };
 
 static const struct regmap_config mii_regmap_config = {
@@ -458,6 +469,7 @@ static void gswip_shutdown(struct platform_device *pdev)
 static const struct gswip_hw_info gswip_xrx200 = {
 	.max_ports = GSWIP_MAX_PORTS,
 	.allowed_cpu_ports = BIT(6),
+	.mdio_regs = &gswip_mdio_regs_xrx200,
 	.mii_cfg = {
 		[0] = GSWIP_MII_CFGp(0),
 		[1] = GSWIP_MII_CFGp(1),
@@ -481,6 +493,7 @@ static const struct gswip_hw_info gswip_xrx200 = {
 static const struct gswip_hw_info gswip_xrx300 = {
 	.max_ports = GSWIP_MAX_PORTS,
 	.allowed_cpu_ports = BIT(6),
+	.mdio_regs = &gswip_mdio_regs_xrx200,
 	.mii_cfg = {
 		[0] = GSWIP_MII_CFGp(0),
 		[1 ... 4] = -1,
