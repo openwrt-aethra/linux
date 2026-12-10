@@ -56,6 +56,9 @@
 #define EBU_CON_IN_CS_S(n)	((n) << 8)
 #define EBU_CON_OUT_CS_S(n)	((n) << 10)
 #define EBU_CON_LAT_EN_CS_P	((0x3D) << 18)
+/* GRX500 only: ALE/CLE latch enables are driven per bus cycle through EBU_CON */
+#define EBU_CON_ALE_LATCH	BIT(18)
+#define EBU_CON_CLE_LATCH	BIT(19)
 
 #define EBU_WAIT		0x0B4
 #define EBU_WAIT_RDBY		BIT(0)
@@ -121,6 +124,8 @@ struct ebu_nand_controller {
 	struct completion dma_access_complete;
 	struct clk *clk;
 	u32 nd_para0;
+	u32 ebu_con;
+	bool latch_ctrl;
 	u8 cs_num;
 	struct ebu_nand_cs cs[MAX_CS];
 };
@@ -140,6 +145,22 @@ static int ebu_nand_waitrdy(struct nand_chip *chip, int timeout_ms)
 				  (status & EBU_WAIT_WR_C), 20, timeout_ms);
 }
 
+/*
+ * On GRX500, writes to the NAND chip are posted. EBU_WAIT_WR_C is set when the
+ * last one has left the bus and is cleared by reading it. The latch enables in
+ * EBU_CON must not change before that.
+ */
+static int ebu_nand_wait_write(struct ebu_nand_controller *ctrl)
+{
+	u32 status;
+
+	if (!ctrl->latch_ctrl)
+		return ebu_nand_waitrdy(&ctrl->chip, 1000);
+
+	return readl_poll_timeout_atomic(ctrl->ebu + EBU_WAIT, status,
+					 status & EBU_WAIT_WR_C, 0, 1000);
+}
+
 static u8 ebu_nand_readb(struct nand_chip *chip)
 {
 	struct ebu_nand_controller *ebu_host = nand_get_controller_data(chip);
@@ -151,29 +172,65 @@ static u8 ebu_nand_readb(struct nand_chip *chip)
 	return val;
 }
 
-static void ebu_nand_writeb(struct nand_chip *chip, u32 offset, u8 value)
+static int ebu_nand_writeb(struct nand_chip *chip, u32 offset, u8 value)
 {
 	struct ebu_nand_controller *ebu_host = nand_get_controller_data(chip);
 	u8 cs_num = ebu_host->cs_num;
 
 	writeb(value, ebu_host->cs[cs_num].chipaddr + offset);
-	ebu_nand_waitrdy(chip, 1000);
+
+	return ebu_nand_wait_write(ebu_host);
+}
+
+/*
+ * The EBU of GRX500 splits a 32 bit access into four bus cycles. Reads stall
+ * the CPU until they are done.
+ */
+static unsigned int ebu_read_words(struct ebu_nand_controller *ebu_host,
+				   u8 *buf, unsigned int len)
+{
+	void __iomem *data = ebu_host->cs[ebu_host->cs_num].chipaddr + HSNAND_CS_OFFS;
+
+	if (!ebu_host->latch_ctrl || !IS_ALIGNED((uintptr_t)buf, sizeof(u32)))
+		return 0;
+
+	ioread32_rep(data, buf, len / sizeof(u32));
+
+	return round_down(len, sizeof(u32));
 }
 
 static void ebu_read_buf(struct nand_chip *chip, u_char *buf, unsigned int len)
 {
-	int i;
+	struct ebu_nand_controller *ebu_host = nand_get_controller_data(chip);
+	unsigned int i;
 
-	for (i = 0; i < len; i++)
+	for (i = ebu_read_words(ebu_host, buf, len); i < len; i++)
 		buf[i] = ebu_nand_readb(chip);
 }
 
-static void ebu_write_buf(struct nand_chip *chip, const u_char *buf, int len)
+static int ebu_write_buf(struct nand_chip *chip, const u_char *buf, unsigned int len)
 {
-	int i;
+	struct ebu_nand_controller *ebu_host = nand_get_controller_data(chip);
+	void __iomem *data = ebu_host->cs[ebu_host->cs_num].chipaddr + HSNAND_CS_OFFS;
+	unsigned int i = 0;
+	int ret;
 
-	for (i = 0; i < len; i++)
-		ebu_nand_writeb(chip, HSNAND_CS_OFFS, buf[i]);
+	if (ebu_host->latch_ctrl && IS_ALIGNED((uintptr_t)buf, sizeof(u32))) {
+		for (; i + sizeof(u32) <= len; i += sizeof(u32)) {
+			iowrite32_rep(data, buf + i, 1);
+			ret = ebu_nand_wait_write(ebu_host);
+			if (ret)
+				return ret;
+		}
+	}
+
+	for (; i < len; i++) {
+		ret = ebu_nand_writeb(chip, HSNAND_CS_OFFS, buf[i]);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static void ebu_nand_disable(struct nand_chip *chip)
@@ -183,16 +240,33 @@ static void ebu_nand_disable(struct nand_chip *chip)
 	writel(0, ebu_host->ebu + EBU_CON);
 }
 
+static void ebu_set_latch(struct ebu_nand_controller *ebu_host, u32 latch)
+{
+	if (!ebu_host->latch_ctrl)
+		return;
+
+	writel(ebu_host->ebu_con | latch, ebu_host->ebu + EBU_CON);
+}
+
 static void ebu_select_chip(struct nand_chip *chip)
 {
 	struct ebu_nand_controller *ebu_host = nand_get_controller_data(chip);
 	void __iomem *nand_con = ebu_host->ebu + EBU_CON;
 	u32 cs = ebu_host->cs_num;
+	u32 lat_en = EBU_CON_LAT_EN_CS_P;
 
-	writel(EBU_CON_NANDM_EN | EBU_CON_CSMUX_E_EN | EBU_CON_CS_P_LOW |
-	       EBU_CON_SE_P_LOW | EBU_CON_WP_P_LOW | EBU_CON_PRE_P_LOW |
-	       EBU_CON_IN_CS_S(cs) | EBU_CON_OUT_CS_S(cs) |
-	       EBU_CON_LAT_EN_CS_P, nand_con);
+	if (ebu_host->latch_ctrl)
+		lat_en &= ~EBU_CON_ALE_LATCH;
+
+	ebu_host->ebu_con = EBU_CON_NANDM_EN | EBU_CON_CSMUX_E_EN |
+			    EBU_CON_CS_P_LOW | EBU_CON_SE_P_LOW |
+			    EBU_CON_WP_P_LOW | EBU_CON_PRE_P_LOW |
+			    EBU_CON_IN_CS_S(cs) | EBU_CON_OUT_CS_S(cs) | lat_en;
+	writel(ebu_host->ebu_con, nand_con);
+
+	/* Forget about the writes of the boot loader */
+	if (ebu_host->latch_ctrl)
+		readl(ebu_host->ebu + EBU_WAIT);
 }
 
 static int ebu_nand_set_timings(struct nand_chip *chip, int csline,
@@ -468,6 +542,19 @@ static int ebu_nand_attach_chip(struct nand_chip *chip)
 	u32 blocksize = mtd->erasesize;
 	int bch_algo, start, val;
 
+	/* The ECC engine of the controller is only needed when nobody else does the ECC */
+	if (chip->ecc.engine_type != NAND_ECC_ENGINE_TYPE_ON_HOST) {
+		/*
+		 * The boards with a GRX500 have chips with on-die ECC. They compute
+		 * it over the whole page, even with another ECC on top of it, so a
+		 * page can only be programmed once.
+		 */
+		if (ebu_host->latch_ctrl)
+			chip->options |= NAND_NO_SUBPAGE_WRITE;
+
+		return 0;
+	}
+
 	/* Default to an ECC size of 512 */
 	if (!chip->ecc.size)
 		chip->ecc.size = 512;
@@ -529,6 +616,7 @@ static int ebu_nand_attach_chip(struct nand_chip *chip)
 static int ebu_nand_exec_op(struct nand_chip *chip,
 			    const struct nand_operation *op, bool check_only)
 {
+	struct ebu_nand_controller *ebu_host = nand_get_controller_data(chip);
 	const struct nand_op_instr *instr = NULL;
 	unsigned int op_id;
 	int i, timeout_ms, ret = 0;
@@ -542,35 +630,50 @@ static int ebu_nand_exec_op(struct nand_chip *chip,
 
 		switch (instr->type) {
 		case NAND_OP_CMD_INSTR:
-			ebu_nand_writeb(chip, HSNAND_CLE_OFFS | HSNAND_CS_OFFS,
-					instr->ctx.cmd.opcode);
+			ebu_set_latch(ebu_host, EBU_CON_CLE_LATCH);
+			ret = ebu_nand_writeb(chip, HSNAND_CLE_OFFS | HSNAND_CS_OFFS,
+					      instr->ctx.cmd.opcode);
 			break;
 
 		case NAND_OP_ADDR_INSTR:
-			for (i = 0; i < instr->ctx.addr.naddrs; i++)
-				ebu_nand_writeb(chip,
-						HSNAND_ALE_OFFS | HSNAND_CS_OFFS,
-						instr->ctx.addr.addrs[i]);
+			ebu_set_latch(ebu_host, EBU_CON_ALE_LATCH);
+			for (i = 0; i < instr->ctx.addr.naddrs && !ret; i++)
+				ret = ebu_nand_writeb(chip,
+						      HSNAND_ALE_OFFS | HSNAND_CS_OFFS,
+						      instr->ctx.addr.addrs[i]);
 			break;
 
 		case NAND_OP_DATA_IN_INSTR:
+			ebu_set_latch(ebu_host, 0);
 			ebu_read_buf(chip, instr->ctx.data.buf.in,
 				     instr->ctx.data.len);
 			break;
 
 		case NAND_OP_DATA_OUT_INSTR:
-			ebu_write_buf(chip, instr->ctx.data.buf.out,
-				      instr->ctx.data.len);
+			ebu_set_latch(ebu_host, 0);
+			ret = ebu_write_buf(chip, instr->ctx.data.buf.out,
+					    instr->ctx.data.len);
 			break;
 
 		case NAND_OP_WAITRDY_INSTR:
 			timeout_ms = instr->ctx.waitrdy.timeout_ms * 1000;
-			ret = ebu_nand_waitrdy(chip, timeout_ms);
+			/*
+			 * On GRX500 the ready flag only follows R/B# after tWB and the
+			 * "write cycle complete" flag is already set at that point, so
+			 * poll the chip's status register instead.
+			 */
+			if (ebu_host->latch_ctrl)
+				ret = nand_soft_waitrdy(chip, instr->ctx.waitrdy.timeout_ms);
+			else
+				ret = ebu_nand_waitrdy(chip, timeout_ms);
 			break;
 		}
+
+		if (ret)
+			return ret;
 	}
 
-	return ret;
+	return 0;
 }
 
 static const struct nand_controller_ops ebu_nand_controller_ops = {
@@ -606,6 +709,8 @@ static int ebu_nand_probe(struct platform_device *pdev)
 
 	ebu_host->dev = dev;
 	nand_controller_init(&ebu_host->controller);
+
+	ebu_host->latch_ctrl = of_device_is_compatible(dev->of_node, "intel,grx500-ebunand");
 
 	ebu_host->ebu = devm_platform_ioremap_resource_byname(pdev, "ebunand");
 	if (IS_ERR(ebu_host->ebu))
@@ -653,19 +758,25 @@ static int ebu_nand_probe(struct platform_device *pdev)
 		goto err_of_node_put;
 	}
 
-	ebu_host->dma_tx = dma_request_chan(dev, "tx");
-	if (IS_ERR(ebu_host->dma_tx)) {
-		ret = dev_err_probe(dev, PTR_ERR(ebu_host->dma_tx),
-				    "failed to request DMA tx chan!.\n");
-		goto err_of_node_put;
-	}
+	/*
+	 * The GRX500 variant only moves data with PIO (the on-die ECC engine of
+	 * the NAND chip is used), so it does not need any DMA channel.
+	 */
+	if (!ebu_host->latch_ctrl) {
+		ebu_host->dma_tx = dma_request_chan(dev, "tx");
+		if (IS_ERR(ebu_host->dma_tx)) {
+			ret = dev_err_probe(dev, PTR_ERR(ebu_host->dma_tx),
+					    "failed to request DMA tx chan!.\n");
+			goto err_of_node_put;
+		}
 
-	ebu_host->dma_rx = dma_request_chan(dev, "rx");
-	if (IS_ERR(ebu_host->dma_rx)) {
-		ret = dev_err_probe(dev, PTR_ERR(ebu_host->dma_rx),
-				    "failed to request DMA rx chan!.\n");
-		ebu_host->dma_rx = NULL;
-		goto err_cleanup_dma;
+		ebu_host->dma_rx = dma_request_chan(dev, "rx");
+		if (IS_ERR(ebu_host->dma_rx)) {
+			ret = dev_err_probe(dev, PTR_ERR(ebu_host->dma_rx),
+					    "failed to request DMA rx chan!.\n");
+			ebu_host->dma_rx = NULL;
+			goto err_cleanup_dma;
+		}
 	}
 
 	resname = devm_kasprintf(dev, GFP_KERNEL, "addr_sel%d", cs);
@@ -737,6 +848,7 @@ static void ebu_nand_remove(struct platform_device *pdev)
 
 static const struct of_device_id ebu_nand_match[] = {
 	{ .compatible = "intel,lgm-ebunand" },
+	{ .compatible = "intel,grx500-ebunand" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, ebu_nand_match);
