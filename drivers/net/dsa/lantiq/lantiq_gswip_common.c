@@ -725,8 +725,10 @@ static int gswip_setup(struct dsa_switch *ds)
 
 	dsa_switch_for_each_cpu_port(cpu_dp, ds) {
 		/* enable special tag insertion on cpu port */
-		regmap_set_bits(priv->gswip, GSWIP_FDMA_PCTRLp(cpu_dp->index),
-				GSWIP_FDMA_PCTRL_STEN);
+		if (!priv->hw_info->cpu_port_pmac)
+			regmap_set_bits(priv->gswip,
+					GSWIP_FDMA_PCTRLp(cpu_dp->index),
+					GSWIP_FDMA_PCTRL_STEN);
 
 		/* accept special tag in ingress direction */
 		regmap_set_bits(priv->gswip,

@@ -98,6 +98,7 @@
 #define   GSWIP_VERSION_2_1		0x021
 #define   GSWIP_VERSION_2_2		0x122
 #define   GSWIP_VERSION_2_2_ETC		0x022
+#define   GSWIP_VERSION_3_0		0x030
 /* The hardware has the 'major/minor' version bytes in the wrong order
  * preventing numerical comparisons. Swap the bytes of the 16-bit value
  * to end up with REV being the most significant byte and MOD being the
@@ -274,6 +275,10 @@ struct gswip_hw_info {
 	 * GSWIP 3.0). It selects the MAC and the PHY address registers.
 	 */
 	s8 mac[GSWIP_MAX_PORTS];
+	/* The CPU port is a PMAC that adds its own header towards the CPU, so
+	 * the FDMA special tag must not be inserted on it.
+	 */
+	bool cpu_port_pmac;
 	s16 mii_cfg[GSWIP_MAX_PORTS];
 	s16 mii_pcdu[GSWIP_MAX_PORTS];
 	bool supports_2500m;
