@@ -111,6 +111,19 @@ config LANTIQ_ETOP
 	help
 	  Support for the MII0 inside the Lantiq SoC
 
+config LANTIQ_GRX500
+	tristate "Intel GRX500 Ethernet"
+	depends on MACH_INTEL_GRX500 || COMPILE_TEST
+	depends on HAS_DMA
+	select PAGE_POOL
+	help
+	  Support for the DMA controllers that connect the CPU to the two
+	  Ethernet switches of the Intel GRX350 and GRX550 SoCs. The switches
+	  are handled by the NET_DSA_LANTIQ_GSWIP_GRX500 driver.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called lantiq_grx500.
+
 config LANTIQ_XRX200
 	tristate "Lantiq / Intel xRX200 PMAC network driver"
 	depends on SOC_TYPE_XWAY
