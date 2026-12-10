@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "grx500.dtsi"
+
+/ {
+	model = "Aethra BG8542EW";
+	compatible = "aethra,bg8542ew", "intel,grx500";
+
+	aliases {
+		led-boot = &led_system;
+		led-failsafe = &led_failure;
+		led-running = &led_system;
+		led-upgrade = &led_system;
+		serial0 = &asc0;
+	};
+
+	i2c_sfp: i2c-sfp {
+		compatible = "i2c-gpio";
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2c_sfp_pins>;
+		sda-gpios = <&gpio0 21 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 22 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-phone-1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			function-enumerator = <1>;
+			gpios = <&sso 5 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-phone-2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			function-enumerator = <2>;
+			gpios = <&sso 6 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-phone-3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			function-enumerator = <3>;
+			gpios = <&sso 7 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-internet {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WAN;
+			gpios = <&sso 8 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-phone-4 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			function-enumerator = <4>;
+			gpios = <&sso 9 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-wireless {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&sso 10 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-line {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_WAN;
+			gpios = <&sso 11 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_system: led-system {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&sso 14 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "timer";
+		};
+
+		led_failure: led-failure {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&sso 15 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "timer";
+		};
+	};
+
+	memory@20000000 {
+		device_type = "memory";
+		/* 256 MiB DDR (the vendor firmware only uses the first 222 MiB) */
+		reg = <0x20000000 0x10000000>;
+	};
+
+	sfp: sfp {
+		compatible = "sff,sfp";
+		i2c-bus = <&i2c_sfp>;
+		los-gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
+		mod-def0-gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
+		tx-disable-gpios = <&sso 22 GPIO_ACTIVE_HIGH>;
+		tx-fault-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+	};
+
+	usb_vbus: regulator-usb-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&sso 21 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * U-Boot relocates itself to the top of the 224 MiB it manages
+		 * and keeps DMA rings and buffers of its network driver there.
+		 * Don't let the kernel allocate them.
+		 */
+		uboot@2de00000 {
+			reg = <0x2de00000 0x00200000>;
+			no-map;
+		};
+
+		/*
+		 * U-Boot leaves the embedded PHYs running, they execute their firmware
+		 * from here and write to it until the switch driver restarts them.
+		 */
+		gphy-firmware@20300000 {
+			reg = <0x20300000 0x00010000>;
+		};
+
+		/* U-Boot clears the end of the memory, this part survives a reset */
+		ramoops@2d800000 {
+			compatible = "ramoops";
+			reg = <0x2d800000 0x00100000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+			ecc-size = <16>;
+		};
+	};
+
+	chosen {
+		/*
+		 * Without any arguments here, the kernel would use the ones of
+		 * the boot loader, which are made for the vendor firmware.
+		 */
+		bootargs = "console=ttyLTQ0,115200";
+		stdout-path = "serial0:115200n8";
+	};
+};
+
+&eth {
+	status = "okay";
+};
+
+&eth_wan {
+	status = "okay";
+};
+
+&pcie0 {
+	/* 2.4 GHz WLAN, Atheros AR9287 */
+	reset-gpios = <&sso 18 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&pcie0_msi {
+	status = "okay";
+};
+
+&pcie1 {
+	/* 5 GHz WLAN, Qualcomm Atheros QCA988x */
+	reset-gpios = <&sso 19 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&pcie1_msi {
+	status = "okay";
+};
+
+&pcie2 {
+	/* DSL, Intel VRX518 */
+	reset-gpios = <&sso 23 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&pcie2_msi {
+	status = "okay";
+};
+
+&sso {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sso_pins>;
+	ngpios = <24>;
+	status = "okay";
+
+	/* In the sockets, these show the first LED signal of the PHYs 2 to 5 */
+	led-controller {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@1 {
+			reg = <1>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <1>;
+			led-gpios = <&sso 1 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+			intel,sso-hw-trigger;
+		};
+
+		led@2 {
+			reg = <2>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <2>;
+			led-gpios = <&sso 2 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+			intel,sso-hw-trigger;
+		};
+
+		led@3 {
+			reg = <3>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <3>;
+			led-gpios = <&sso 3 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+			intel,sso-hw-trigger;
+		};
+
+		led@4 {
+			reg = <4>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			function-enumerator = <4>;
+			led-gpios = <&sso 4 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+			intel,sso-hw-trigger;
+		};
+	};
+};
+
+&usb0 {
+	vbus-supply = <&usb_vbus>;
+	status = "okay";
+};
+
+&pinctrl {
+	/*
+	 * The boot loader leaves these in open drain mode, in which the pad stays
+	 * low while the GPIO is an input. The GPIO core emulates open drain.
+	 */
+	i2c_sfp_pins: i2c-sfp-pins {
+		pins = <21>, <22>;
+		groups = "i2c-sfp";
+		pinmux = <0>, <0>;
+		drive-push-pull;
+	};
+
+	mdio_r_pins: mdio-r-pins {
+		pins = <32>, <33>;
+		function = "mdio-r";
+		groups = "mdio-r";
+		pinmux = <1>, <1>;
+		drive-open-drain;
+	};
+};
+
+/* The WAN port uses an external PHY, GPHY6 is not connected */
+&gphy6 {
+	status = "disabled";
+};
+
+&gphy6_fw {
+	status = "disabled";
+};
+
+&gswip_r {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio_r_pins>;
+	dsa,member = <1 0>;
+	status = "okay";
+
+	mdio {
+		/* Marvell 88E1512, for both the "eth1" jack and the SFP cage */
+		wan_phy: ethernet-phy@0 {
+			compatible = "ethernet-phy-id0141.0dd1",
+				     "ethernet-phy-ieee802.3-c22";
+			reg = <0>;
+			reset-gpios = <&sso 20 GPIO_ACTIVE_LOW>;
+			reset-assert-us = <10000>;
+			reset-deassert-us = <10000>;
+			sfp = <&sfp>;
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			phy-mode = "internal";
+			ethernet = <&eth_wan>;
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+
+		port@f {
+			reg = <15>;
+			label = "wan";
+			phy-mode = "rgmii-id";
+			phy-handle = <&wan_phy>;
+		};
+	};
+};
+
+&gswip {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			phy-mode = "internal";
+			ethernet = <&eth>;
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan1";
+			phy-mode = "internal";
+			phy-handle = <&gphy2>;
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan2";
+			phy-mode = "internal";
+			phy-handle = <&gphy3>;
+		};
+
+		port@4 {
+			reg = <4>;
+			label = "lan3";
+			phy-mode = "internal";
+			phy-handle = <&gphy4>;
+		};
+
+		port@5 {
+			reg = <5>;
+			label = "lan4";
+			phy-mode = "internal";
+			phy-handle = <&gphy5>;
+		};
+	};
+};
+
+&gphy_fw {
+	compatible = "intel,grx500a2x-gphy-fw", "lantiq,gphy-fw";
+};
+
+&nand_flash {
+	/*
+	 * The boot loader of the vendor does not know about the on-die ECC and
+	 * only reads pages which have this ECC in their spare area.
+	 */
+	nand-ecc-mode = "soft";
+	nand-ecc-algo = "bch";
+	nand-ecc-strength = <4>;
+	nand-ecc-step-size = <512>;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "u-boot";
+			reg = <0x0 0x100000>;
+			read-only;
+		};
+
+		partition@100000 {
+			label = "u-boot-env";
+			reg = <0x100000 0x80000>;
+		};
+
+		/* JFFS2 of the vendor firmware with the MAC address of the board */
+		partition@180000 {
+			label = "factory";
+			reg = <0x180000 0x280000>;
+			read-only;
+		};
+
+		/* The boot loader reads the firmware image from here */
+		partition@400000 {
+			label = "kernel";
+			reg = <0x400000 0x800000>;
+		};
+
+		/*
+		 * The last 4 blocks of the chip are left out, the vendor firmware
+		 * and the boot loader keep their bad block table there.
+		 *
+		 * Not "linux,ubi": the vendor firmware has a UBI device of its own
+		 * at the end of this partition. Attaching the whole partition as
+		 * UBI erases the blocks in front of it, the vendor firmware.
+		 */
+		partition@c00000 {
+			label = "ubi";
+			reg = <0xc00000 0x7380000>;
+		};
+	};
+};

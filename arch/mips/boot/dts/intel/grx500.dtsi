@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: GPL-2.0
+// Copyright (C) 2026 Grische <github@grische.xyz>
+/*
+ * Intel/Lantiq GRX350/GRX500 (xRX500) SoC, interAptiv MIPS32r2 BE.
+ * Peripheral map taken from the vendor (UGW) device tree of the Aethra BG8544E firmware.
+ */
+#include <dt-bindings/clock/intel,grx500-cgu.h>
+#include <dt-bindings/interrupt-controller/mips-gic.h>
+
+/ {
+	compatible = "intel,grx500";
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "mti,interaptiv";
+			reg = <0>;
+			clocks = <&cgu GRX500_CLK_CPU>;
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* SPL/boot code kept running by the 4KEc, plus mailboxes used by the other cores */
+		spl@20000000 {
+			reg = <0x20000000 0x00100000>;
+		};
+	};
+
+	xtal: xtal-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <40000000>;
+	};
+
+	cpu_intc: interrupt-controller {
+		compatible = "mti,cpu-interrupt-controller";
+		#address-cells = <0>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+	};
+
+	/* Coherence manager / GIC block (only reachable from the interAptiv, not the 4KEc) */
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		cpc@12310000 {
+			compatible = "mti,mips-cpc";
+			reg = <0x12310000 0x8000>;
+		};
+
+		gic: interrupt-controller@12320000 {
+			compatible = "mti,gic";
+			reg = <0x12320000 0x20000>;
+			interrupt-controller;
+			#address-cells = <0>;
+			#interrupt-cells = <3>;
+
+			timer {
+				compatible = "mti,gic-timer";
+				interrupts = <GIC_LOCAL 1 IRQ_TYPE_NONE>;
+				/* the GIC counter runs at the CPU clock */
+				clocks = <&cgu GRX500_CLK_CPU>;
+			};
+
+			watchdog {
+				compatible = "intel,grx500-wdt";
+				interrupts = <GIC_LOCAL 0 IRQ_TYPE_NONE>;
+				clocks = <&cgu GRX500_CLK_CPU>;
+				intel,rcu = <&rcu>;
+			};
+		};
+
+		/*
+		 * Reset Control Unit. The two cells of a reset are the bit in
+		 * the request register and the bit in the status register, they
+		 * are not the same for most of the first bank.
+		 */
+		rcu: syscon@16000000 {
+			compatible = "intel,grx500-rcu", "simple-mfd", "syscon";
+			reg = <0x16000000 0x100>;
+			ranges = <0x0 0x16000000 0x100>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			/*
+			 * No endianness property: the kernel does not swap on this SoC,
+			 * and "big-endian" or "native-endian" would swap the bytes.
+			 */
+
+			rcu_reset0: reset-controller@10 {
+				compatible = "intel,grx500-reset", "lantiq,xrx200-reset";
+				reg = <0x10 0x4>, <0x14 0x4>;
+				#reset-cells = <2>;
+			};
+
+			rcu_reset1: reset-controller@48 {
+				compatible = "intel,grx500-reset", "lantiq,xrx200-reset";
+				reg = <0x48 0x4>, <0x24 0x4>;
+				#reset-cells = <2>;
+			};
+
+			reboot {
+				compatible = "syscon-reboot";
+				offset = <0x10>;
+				mask = <0x40000000>;
+			};
+		};
+
+		chiptop: syscon@16080000 {
+			compatible = "intel,grx500-chiptop", "syscon", "simple-mfd";
+			reg = <0x16080000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			thermal: thermal-sensor@100 {
+				compatible = "intel,grx500-thermal";
+				reg = <0x100 0x8>;
+				interrupt-parent = <&gic>;
+				interrupts = <GIC_SHARED 19 IRQ_TYPE_LEVEL_HIGH>;
+				#thermal-sensor-cells = <1>;
+			};
+		};
+
+		cgu: clock-controller@16200000 {
+			compatible = "intel,grx500-cgu";
+			reg = <0x16200000 0x200>;
+			clocks = <&xtal>;
+			#clock-cells = <1>;
+		};
+
+		asc0: serial@16600000 {
+			compatible = "lantiq,asc";
+			reg = <0x16600000 0x100000>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 103 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SHARED 105 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SHARED 106 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cgu GRX500_CLK_SSX4>, <&cgu GRX500_CLK_SSX4>;
+			clock-names = "freq", "asc";
+		};
+
+		pinctrl: pinctrl@16c80000 {
+			compatible = "intel,grx500-io", "intel,lgm-io";
+			reg = <0x16c80000 0x200>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x16c00000 0x16c00000 0x200>;
+
+			/* The shift registers behind the LEDs and the reset lines */
+			sso_pins: sso-pins {
+				pins = <4>, <5>, <6>;
+				function = "sso";
+				groups = "sso";
+				pinmux = <1>, <1>, <1>;
+			};
+
+			gpio0: gpio@16c00000 {
+				reg = <0x16c00000 0x80>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				gpio-ranges = <&pinctrl 0 0 32>;
+				interrupt-controller;
+				#interrupt-cells = <2>;
+				interrupt-parent = <&gic>;
+				interrupts = <GIC_SHARED 172 IRQ_TYPE_LEVEL_HIGH>;
+			};
+
+			gpio1: gpio@16c00100 {
+				reg = <0x16c00100 0x80>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				gpio-ranges = <&pinctrl 0 32 32>;
+				interrupt-controller;
+				#interrupt-cells = <2>;
+				interrupt-parent = <&gic>;
+				interrupts = <GIC_SHARED 173 IRQ_TYPE_LEVEL_HIGH>;
+			};
+		};
+
+		pcie_phy1: phy@18000000 {
+			compatible = "intel,grx500-pciephy";
+			reg = <0x18000000 0x100000>;
+			#phy-cells = <0>;
+			clocks = <&cgu GRX500_CLK_PCIE_PHY>;
+			resets = <&rcu_reset0 13 11>;
+			intel,syscon = <&chiptop 0x120 23>;
+		};
+
+		pcie1_msi: msi-controller@18200000 {
+			compatible = "intel,grx500-msi-pic";
+			reg = <0x18200000 0x100000>,
+			      <0x18100000 0x100000>;
+			reg-names = "pic", "msi";
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 37 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 38 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 39 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 40 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 41 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 42 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 43 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 44 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&cgu GRX500_CLK_PCIE1>;
+			msi-controller;
+			#msi-cells = <0>;
+			status = "disabled";
+		};
+
+		pcie1: pcie@18400000 {
+			compatible = "intel,grx500-pcie";
+			reg = <0x18400000 0x100000>,
+			      <0xb7000000 0x800000>,
+			      <0x18300000 0x100000>;
+			reg-names = "dbi", "config", "app";
+			device_type = "pci";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			linux,pci-domain = <1>;
+			bus-range = <0x00 0x07>;
+			ranges = <0x02000000 0 0xb4000000 0xb4000000 0 0x3000000>;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic GIC_SHARED 9 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic GIC_SHARED 10 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic GIC_SHARED 11 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic GIC_SHARED 12 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "ir";
+			msi-parent = <&pcie1_msi>;
+			clocks = <&cgu GRX500_CLK_PCIE1>;
+			max-link-speed = <2>;
+			phys = <&pcie_phy1>;
+			phy-names = "pcie";
+			intel,syscon = <&chiptop 0x4c 8>;
+			status = "disabled";
+		};
+
+		pcie_phy0: phy@18500000 {
+			compatible = "intel,grx500-pciephy";
+			reg = <0x18500000 0x100000>;
+			#phy-cells = <0>;
+			clocks = <&cgu GRX500_CLK_PCIE_PHY>;
+			resets = <&rcu_reset0 12 24>;
+			intel,syscon = <&chiptop 0x120 22>;
+		};
+
+		pcie0_msi: msi-controller@18700000 {
+			compatible = "intel,grx500-msi-pic";
+			reg = <0x18700000 0x100000>,
+			      <0x18600000 0x100000>;
+			reg-names = "pic", "msi";
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 128 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 129 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 130 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 131 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 132 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 133 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 134 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 135 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&cgu GRX500_CLK_PCIE0>;
+			msi-controller;
+			#msi-cells = <0>;
+			status = "disabled";
+		};
+
+		pcie0: pcie@18900000 {
+			compatible = "intel,grx500-pcie";
+			reg = <0x18900000 0x100000>,
+			      <0xbb000000 0x800000>,
+			      <0x18800000 0x100000>;
+			reg-names = "dbi", "config", "app";
+			device_type = "pci";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			linux,pci-domain = <0>;
+			bus-range = <0x00 0x07>;
+			ranges = <0x02000000 0 0xb8000000 0xb8000000 0 0x3000000>;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic GIC_SHARED 136 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic GIC_SHARED 137 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic GIC_SHARED 138 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic GIC_SHARED 139 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 152 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "ir";
+			msi-parent = <&pcie0_msi>;
+			clocks = <&cgu GRX500_CLK_PCIE0>;
+			max-link-speed = <2>;
+			phys = <&pcie_phy0>;
+			phy-names = "pcie";
+			intel,syscon = <&chiptop 0x4c 4>;
+			status = "disabled";
+		};
+
+		pcie_phy2: phy@18a00000 {
+			compatible = "intel,grx500-pciephy";
+			reg = <0x18a00000 0x100000>;
+			#phy-cells = <0>;
+			clocks = <&cgu GRX500_CLK_PCIE_PHY>;
+			resets = <&rcu_reset0 10 10>;
+			intel,syscon = <&chiptop 0x120 24>;
+		};
+
+		pcie2_msi: msi-controller@18c00000 {
+			compatible = "intel,grx500-msi-pic";
+			reg = <0x18c00000 0x100000>,
+			      <0x18b00000 0x100000>;
+			reg-names = "pic", "msi";
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 24 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 25 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 26 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 27 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 28 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 29 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 30 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SHARED 31 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&cgu GRX500_CLK_PCIE2>;
+			msi-controller;
+			#msi-cells = <0>;
+			status = "disabled";
+		};
+
+		pcie2: pcie@18e00000 {
+			compatible = "intel,grx500-pcie";
+			reg = <0x18e00000 0x100000>,
+			      <0xbf000000 0x800000>,
+			      <0x18d00000 0x100000>;
+			reg-names = "dbi", "config", "app";
+			device_type = "pci";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			linux,pci-domain = <2>;
+			bus-range = <0x00 0x07>;
+			ranges = <0x02000000 0 0xbc000000 0xbc000000 0 0x3000000>;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &gic GIC_SHARED 155 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 2 &gic GIC_SHARED 156 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 3 &gic GIC_SHARED 157 IRQ_TYPE_LEVEL_HIGH>,
+					<0 0 0 4 &gic GIC_SHARED 158 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 55 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "ir";
+			msi-parent = <&pcie2_msi>;
+			clocks = <&cgu GRX500_CLK_PCIE2>;
+			max-link-speed = <2>;
+			phys = <&pcie_phy2>;
+			phy-names = "pcie";
+			intel,syscon = <&chiptop 0x4c 12>;
+			status = "disabled";
+		};
+
+		gswip_r: switch@1a000000 {
+			compatible = "intel,grx500-gswip-r";
+			reg = <0x1a000000 0x3c00>, <0x1a003c00 0x400>;
+			reg-names = "switch", "top";
+			clocks = <&cgu GRX500_CLK_GATE_PAE>;
+			intel,chiptop = <&chiptop>;
+			status = "disabled";
+
+			mdio {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				gphy6: ethernet-phy@1 {
+					reg = <1>;
+					timing-role = "preferred-master";
+				};
+			};
+		};
+
+		eth_wan: ethernet@1a100000 {
+			compatible = "intel,grx500-eth";
+			reg = <0x1a100000 0x1000>, <0x1a200000 0x1000>;
+			reg-names = "tx", "rx";
+			clocks = <&cgu GRX500_CLK_GATE_PAE>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 65 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SHARED 66 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "tx", "rx";
+			status = "disabled";
+		};
+
+		gswip: switch@1c000000 {
+			compatible = "intel,grx500-gswip";
+			reg = <0x1c000000 0x3c00>, <0x1c003c00 0x400>;
+			reg-names = "switch", "top";
+			clocks = <&cgu GRX500_CLK_GATE_GSWIP>;
+			status = "disabled";
+
+			mdio {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				gphy2: ethernet-phy@2 {
+					reg = <2>;
+					timing-role = "preferred-master";
+				};
+
+				gphy3: ethernet-phy@3 {
+					reg = <3>;
+					timing-role = "preferred-master";
+				};
+
+				gphy4: ethernet-phy@4 {
+					reg = <4>;
+					timing-role = "preferred-master";
+				};
+
+				gphy5: ethernet-phy@5 {
+					reg = <5>;
+					timing-role = "preferred-master";
+				};
+			};
+
+			gphy_fw: gphy-fw {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				firmware-name = "lantiq/xrx500-phy-fw.bin";
+
+				gphy@2 {
+					reg = <2>;
+					resets = <&rcu_reset0 29 28>;
+					reset-names = "gphy";
+				};
+
+				gphy@3 {
+					reg = <3>;
+					resets = <&rcu_reset0 28 23>;
+					reset-names = "gphy";
+				};
+
+				gphy@4 {
+					reg = <4>;
+					resets = <&rcu_reset0 26 22>;
+					reset-names = "gphy";
+				};
+
+				gphy@5 {
+					reg = <5>;
+					resets = <&rcu_reset0 25 25>;
+					reset-names = "gphy";
+				};
+
+				/* the WAN PHY, on the MDIO bus of GSWIP-R */
+				gphy6_fw: gphy@6 {
+					reg = <6>;
+					resets = <&rcu_reset0 31 30>;
+					reset-names = "gphy";
+				};
+			};
+		};
+
+		eth: ethernet@1c100000 {
+			compatible = "intel,grx500-eth";
+			reg = <0x1c100000 0x1000>, <0x1c200000 0x1000>;
+			reg-names = "tx", "rx";
+			clocks = <&cgu GRX500_CLK_GATE_GSWIP>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 67 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SHARED 68 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "tx", "rx";
+			status = "disabled";
+		};
+
+		sso: gpio@16d00000 {
+			compatible = "intel,grx500-ssoled";
+			reg = <0x16d00000 0x2cc>;
+			clocks = <&cgu GRX500_CLK_SSO>, <&cgu GRX500_CLK_SSX4>;
+			clock-names = "sso", "fpid";
+			gpio-controller;
+			#gpio-cells = <2>;
+			status = "disabled";
+		};
+
+		nand-controller@16f00000 {
+			compatible = "intel,grx500-ebunand";
+			reg = <0x16f00000 0x100>,
+			      <0x17000000 0x300>,
+			      <0x17400000 0x8000>,
+			      <0x17c00000 0x1000>,
+			      <0x17400000 0x4>,
+			      <0x17c00000 0x4>;
+			reg-names = "ebunand", "hsnand", "nand_cs0", "nand_cs1",
+				    "addr_sel0", "addr_sel1";
+			clocks = <&cgu GRX500_CLK_SSX4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			nand_flash: nand@1 {
+				reg = <1>;
+				label = "nand";
+			};
+		};
+
+		usb0: usb@1a300000 {
+			compatible = "intel,grx500-dwc3";
+			reg = <0x1a300000 0x100000>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 54 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cgu GRX500_CLK_USB0>;
+			resets = <&rcu_reset1 4 4>;
+			intel,chiptop = <&chiptop 0x18>;
+			dr_mode = "host";
+			status = "disabled";
+		};
+
+		usb1: usb@1a500000 {
+			compatible = "intel,grx500-dwc3";
+			reg = <0x1a500000 0x100000>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 83 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cgu GRX500_CLK_USB1>;
+			resets = <&rcu_reset1 5 5>;
+			intel,chiptop = <&chiptop 0x34>;
+			dr_mode = "host";
+			status = "disabled";
+		};
+
+		coherent-bus {
+			compatible = "simple-bus";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+			/* RAM through the caches of the CPU (IOCU) */
+			dma-ranges = <0xc0000000 0x20000000 0x10000000>;
+
+			crypto@1e100000 {
+				compatible = "intel,grx500-eip97";
+				reg = <0x1e100000 0x100000>;
+				interrupt-parent = <&gic>;
+				interrupts = <GIC_SHARED 90 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SHARED 91 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SHARED 92 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SHARED 93 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SHARED 89 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "ring0", "ring1", "ring2", "ring3", "eip";
+				clocks = <&cgu GRX500_CLK_EIP97>;
+				dma-coherent;
+			};
+		};
+	};
+
+	thermal-zones {
+		soc0-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermal 0>;
+
+			trips {
+				soc0-crit {
+					temperature = <125000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+
+		soc1-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&thermal 1>;
+
+			trips {
+				soc1-crit {
+					temperature = <125000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+};
