@@ -448,7 +448,7 @@ static int gswip_port_enable(struct dsa_switch *ds, int port,
 {
 	struct gswip_priv *priv = ds->priv;
 
-	if (!dsa_is_cpu_port(ds, port)) {
+	if (!dsa_is_cpu_port(ds, port) && gswip_port_has_mac(priv, port)) {
 		u32 mdio_phy = 0;
 
 		if (phydev)
@@ -1297,8 +1297,10 @@ static int gswip_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
 	/* Enable MLEN for ports with non-standard MTUs, including the special
 	 * header on the CPU port added above.
 	 */
-	regmap_assign_bits(priv->gswip, GSWIP_MAC_CTRL_2p(port),
-			   GSWIP_MAC_CTRL_2_MLEN, new_mtu != ETH_DATA_LEN);
+	if (gswip_port_has_mac(priv, port))
+		regmap_assign_bits(priv->gswip,
+				   GSWIP_MAC_CTRL_2p(gswip_mac_idx(priv, port)),
+				   GSWIP_MAC_CTRL_2_MLEN, new_mtu != ETH_DATA_LEN);
 
 	return 0;
 }
@@ -1365,7 +1367,7 @@ static void gswip_port_set_speed(struct gswip_priv *priv, int port, int speed,
 	regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 			  GSWIP_MDIO_PHY_SPEED_MASK, mdio_phy);
 	gswip_mii_mask_cfg(priv, GSWIP_MII_CFG_RATE_MASK, mii_cfg, port);
-	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(port),
+	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(gswip_mac_idx(priv, port)),
 			  GSWIP_MAC_CTRL_0_GMII_MASK, mac_ctrl_0);
 }
 
@@ -1381,7 +1383,7 @@ static void gswip_port_set_duplex(struct gswip_priv *priv, int port, int duplex)
 		mdio_phy = GSWIP_MDIO_PHY_FDUP_DIS;
 	}
 
-	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(port),
+	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(gswip_mac_idx(priv, port)),
 			  GSWIP_MAC_CTRL_0_FDUP_MASK, mac_ctrl_0);
 	regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 			  GSWIP_MDIO_PHY_FDUP_MASK, mdio_phy);
@@ -1410,7 +1412,7 @@ static void gswip_port_set_pause(struct gswip_priv *priv, int port,
 			   GSWIP_MDIO_PHY_FCONRX_DIS;
 	}
 
-	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(port),
+	regmap_write_bits(priv->gswip, GSWIP_MAC_CTRL_0p(gswip_mac_idx(priv, port)),
 			  GSWIP_MAC_CTRL_0_FCON_MASK, mac_ctrl_0);
 	regmap_write_bits(priv->mdio, gswip_mdio_phy_reg(priv, port),
 			  GSWIP_MDIO_PHY_FCONTX_MASK | GSWIP_MDIO_PHY_FCONRX_MASK,
@@ -1478,7 +1480,7 @@ static void gswip_phylink_mac_link_down(struct phylink_config *config,
 
 	gswip_mii_mask_cfg(priv, GSWIP_MII_CFG_EN, 0, port);
 
-	if (!dsa_port_is_cpu(dp))
+	if (gswip_port_has_mac(priv, port) && !dsa_port_is_cpu(dp))
 		gswip_port_set_link(priv, port, false);
 }
 
@@ -1493,7 +1495,11 @@ static void gswip_phylink_mac_link_up(struct phylink_config *config,
 	struct gswip_priv *priv = dp->ds->priv;
 	int port = dp->index;
 
-	if (!dsa_port_is_cpu(dp) || interface != PHY_INTERFACE_MODE_INTERNAL) {
+	/* Ports without a MAC (the PMAC of GSWIP 3.0) have neither MAC nor
+	 * PHY address (link control) registers.
+	 */
+	if (gswip_port_has_mac(priv, port) &&
+	    (!dsa_port_is_cpu(dp) || interface != PHY_INTERFACE_MODE_INTERNAL)) {
 		gswip_port_set_link(priv, port, true);
 		gswip_port_set_speed(priv, port, speed, interface);
 		gswip_port_set_duplex(priv, port, duplex);
@@ -1585,7 +1591,7 @@ static void gswip_phylink_mac_disable_tx_lpi(struct phylink_config *config)
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 	struct gswip_priv *priv = dp->ds->priv;
 
-	regmap_clear_bits(priv->gswip, GSWIP_MAC_CTRL_4p(dp->index),
+	regmap_clear_bits(priv->gswip, GSWIP_MAC_CTRL_4p(gswip_mac_idx(priv, dp->index)),
 			  GSWIP_MAC_CTRL_4_LPIEN);
 }
 
@@ -1595,7 +1601,7 @@ static int gswip_phylink_mac_enable_tx_lpi(struct phylink_config *config,
 	struct dsa_port *dp = dsa_phylink_to_port(config);
 	struct gswip_priv *priv = dp->ds->priv;
 
-	return regmap_update_bits(priv->gswip, GSWIP_MAC_CTRL_4p(dp->index),
+	return regmap_update_bits(priv->gswip, GSWIP_MAC_CTRL_4p(gswip_mac_idx(priv, dp->index)),
 				  GSWIP_MAC_CTRL_4_LPIEN |
 				  GSWIP_MAC_CTRL_4_GWAIT_MASK |
 				  GSWIP_MAC_CTRL_4_WAIT_MASK,
@@ -1607,6 +1613,9 @@ static int gswip_phylink_mac_enable_tx_lpi(struct phylink_config *config,
 static bool gswip_support_eee(struct dsa_switch *ds, int port)
 {
 	struct gswip_priv *priv = ds->priv;
+
+	if (!gswip_port_has_mac(priv, port))
+		return false;
 
 	if (GSWIP_VERSION_GE(priv, GSWIP_VERSION_2_2))
 		return true;

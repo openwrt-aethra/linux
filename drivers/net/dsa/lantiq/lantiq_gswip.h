@@ -259,7 +259,7 @@ struct gswip_mdio_regs {
 	u8 write;
 	u8 mdc_cfg0;
 	u8 mdc_cfg1;
-	/* PHY address register of port p: phy_base + p * phy_stride */
+	/* PHY address register of MAC m: phy_base + m * phy_stride */
 	u8 phy_base;
 	s8 phy_stride;
 	/* MDC_CFG1.FREQ value giving a suitable MDC clock */
@@ -270,6 +270,10 @@ struct gswip_hw_info {
 	int max_ports;
 	unsigned int allowed_cpu_ports;
 	const struct gswip_mdio_regs *mdio_regs;
+	/* MAC of each port, -1 for ports without one (e.g. the PMAC of
+	 * GSWIP 3.0). It selects the MAC and the PHY address registers.
+	 */
+	s8 mac[GSWIP_MAX_PORTS];
 	s16 mii_cfg[GSWIP_MAX_PORTS];
 	s16 mii_pcdu[GSWIP_MAX_PORTS];
 	bool supports_2500m;
@@ -314,12 +318,22 @@ struct gswip_priv {
 	u16 version;
 };
 
+static inline bool gswip_port_has_mac(struct gswip_priv *priv, int port)
+{
+	return priv->hw_info->mac[port] >= 0;
+}
+
+static inline int gswip_mac_idx(struct gswip_priv *priv, int port)
+{
+	return priv->hw_info->mac[port];
+}
+
 static inline unsigned int gswip_mdio_phy_reg(struct gswip_priv *priv,
 					      int port)
 {
 	const struct gswip_mdio_regs *regs = priv->hw_info->mdio_regs;
 
-	return regs->phy_base + port * regs->phy_stride;
+	return regs->phy_base + gswip_mac_idx(priv, port) * regs->phy_stride;
 }
 
 int gswip_probe_common(struct gswip_priv *priv, u32 version);

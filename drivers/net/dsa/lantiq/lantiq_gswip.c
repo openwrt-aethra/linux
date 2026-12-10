@@ -468,6 +468,7 @@ static void gswip_shutdown(struct platform_device *pdev)
 
 static const struct gswip_hw_info gswip_xrx200 = {
 	.max_ports = GSWIP_MAX_PORTS,
+	.mac = { 0, 1, 2, 3, 4, 5, 6 },
 	.allowed_cpu_ports = BIT(6),
 	.mdio_regs = &gswip_mdio_regs_xrx200,
 	.mii_cfg = {
@@ -492,6 +493,7 @@ static const struct gswip_hw_info gswip_xrx200 = {
 
 static const struct gswip_hw_info gswip_xrx300 = {
 	.max_ports = GSWIP_MAX_PORTS,
+	.mac = { 0, 1, 2, 3, 4, 5, 6 },
 	.allowed_cpu_ports = BIT(6),
 	.mdio_regs = &gswip_mdio_regs_xrx200,
 	.mii_cfg = {
