@@ -242,7 +242,7 @@
 
 #define GSWIP_VLAN_UNAWARE_PVID	0
 
-#define GSWIP_MAX_PORTS		7
+#define GSWIP_MAX_PORTS		16
 
 struct gswip_pce_microcode {
 	u16 val_3;
