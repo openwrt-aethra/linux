@@ -1550,21 +1550,34 @@ static u32 gswip_bcm_ram_entry_read(struct gswip_priv *priv, u32 table,
 	return result;
 }
 
+/* The RMON counters of a port are kept in the BM RAM table with the port's
+ * number, except on GSWIP 3.0 which has 16 ports and keeps the counters of
+ * ports 8 to 15 in the tables 16 to 23.
+ */
+static u32 gswip_rmon_table(struct gswip_priv *priv, int port)
+{
+	if (GSWIP_VERSION_GE(priv, GSWIP_VERSION_3_0) && port >= 8)
+		return port + 8;
+
+	return port;
+}
+
 static void gswip_get_ethtool_stats(struct dsa_switch *ds, int port,
 				    uint64_t *data)
 {
 	struct gswip_priv *priv = ds->priv;
 	const struct gswip_rmon_cnt_desc *rmon_cnt;
+	u32 table = gswip_rmon_table(priv, port);
 	int i;
 	u64 high;
 
 	for (i = 0; i < ARRAY_SIZE(gswip_rmon_cnt); i++) {
 		rmon_cnt = &gswip_rmon_cnt[i];
 
-		data[i] = gswip_bcm_ram_entry_read(priv, port,
+		data[i] = gswip_bcm_ram_entry_read(priv, table,
 						   rmon_cnt->offset);
 		if (rmon_cnt->size == 2) {
-			high = gswip_bcm_ram_entry_read(priv, port,
+			high = gswip_bcm_ram_entry_read(priv, table,
 							rmon_cnt->offset + 1);
 			data[i] |= high << 32;
 		}
