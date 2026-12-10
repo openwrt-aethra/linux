@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mips/intel,grx500.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Intel GRX500 (GRX350/GRX550, xRX500) SoC series
+
+maintainers:
+  - linux-mips@vger.kernel.org
+
+description:
+  The Intel (formerly Lantiq) GRX500 family are home gateway SoCs built
+  around a MIPS interAptiv multi-core CPU cluster with a Coherence Manager and
+  a Global Interrupt Controller, a packet processing engine and an Ethernet
+  switch.
+
+properties:
+  $nodename:
+    const: "/"
+  compatible:
+    oneOf:
+      - items:
+          - enum:
+              - aethra,bg8542ew
+          - const: intel,grx500
+
+additionalProperties: true
+
+...
