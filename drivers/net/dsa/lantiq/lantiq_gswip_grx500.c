@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Intel GRX350/GRX550 (GRX500 family) GSWIP-L switch driver
+ *
+ * The GRX500 SoCs contain two GSWIP 3.0 switches. GSWIP-L connects the
+ * internal Gigabit PHYs (and an xMII port) to the SoC through the PMAC on its
+ * port 0. GSWIP-R is part of the packet acceleration engine and serves the
+ * WAN port; it is not handled here.
+ */
+
+#include <linux/bitfield.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/reset.h>
+
+#include <net/dsa.h>
+
+#include "lantiq_gswip.h"
+#include "lantiq_gswip3_pce.h"
+
+/* FDMA parser result insertion, in the switch register range */
+#define GRX500_FDMA_PASR		0xa47
+#define  GRX500_FDMA_PASR_CPU		GENMASK(1, 0)
+
+/* PMAC registers, in the switch register range */
+#define GRX500_PMAC_CTRL_4		0xd07
+#define  GRX500_PMAC_CTRL_4_FLAGEN	BIT(0)
+#define GRX500_PMAC_TBL_VAL(n)		(0xd44 - (n))
+#define GRX500_PMAC_TBL_ADDR		0xd45
+#define GRX500_PMAC_TBL_CTRL		0xd46
+#define  GRX500_PMAC_TBL_CTRL_BAS	BIT(15)
+#define  GRX500_PMAC_TBL_CTRL_OPMOD_WR	BIT(5)
+#define  GRX500_PMAC_TBL_CTRL_ADDR	GENMASK(2, 0)
+#define   GRX500_PMAC_TBL_IGCFG		1
+#define   GRX500_PMAC_TBL_EGCFG		2
+
+/* PMAC ingress configuration table, one entry per DMA TX channel. VAL0..3
+ * hold a default PMAC header, VAL4 selects which fields are taken from the
+ * default header instead of the header of the frame.
+ */
+#define GRX500_PMAC_IG_PRESENT		BIT(0)
+#define GRX500_PMAC_IG_DEF_SPPID	BIT(1)
+#define GRX500_PMAC_IG_DEF_SUBIF	BIT(2)
+#define GRX500_PMAC_IG_DEF_CLASS_EN	BIT(3)
+#define GRX500_PMAC_IG_DEF_PMAP_EN	BIT(4)
+#define GRX500_PMAC_IG_DEF_CLASS	BIT(5)
+#define GRX500_PMAC_IG_DEF_PMAP		BIT(6)
+#define GRX500_PMAC_IG_ERR_DISC		BIT(7)
+#define GRX500_PMAC_DMA_CHANNELS	16
+
+/* PMAC egress configuration table, addressed by destination port, traffic
+ * class and the flow ID MSBs (when PMAC_CTRL_4.FLAGEN is clear).
+ */
+#define GRX500_PMAC_EG_ADDR(port, tc, flow)	((port) | (tc) << 4 | (flow) << 8)
+#define GRX500_PMAC_EG_PMAC		BIT(0)
+#define GRX500_NUM_TC			16
+#define GRX500_NUM_FLOW_MSB		4
+
+/* Top level registers: MDIO master, xMII and GPHY configuration */
+#define GRX500_TOP_MII_CFG1		0x09
+#define GRX500_TOP_MII_PCDU1		0x0a
+#define GRX500_TOP_GPHY_REGS(n)		(0x88 + 4 * ((n) - 2))
+#define  GRX500_TOP_GPHY_CFG		0
+#define   GRX500_TOP_GPHY_CFG_DEFAULT	0x3
+#define  GRX500_TOP_GPHY_BFDEV		1
+#define   GRX500_TOP_GPHY_BFDEV_DEFAULT	0x51ec
+#define  GRX500_TOP_GPHY_LBADR		2
+#define  GRX500_TOP_GPHY_MBADR		3
+
+#define GRX500_GPHY_MIN			2
+#define GRX500_GPHY_MAX			6
+#define GRX500_GPHY_FW_ALIGN		SZ_16K
+
+#define GRX500_CPU_PORT			0
+
+static const struct gswip_mdio_regs gswip_mdio_regs_grx500 = {
+	.ctrl = 0x04,
+	.read = 0x05,
+	.write = 0x06,
+	.mdc_cfg0 = 0x07,
+	.mdc_cfg1 = 0x08,
+	.phy_base = 0x44,
+	.phy_stride = 4,
+	.mdc_freq = 0xff,	/* as used by the vendor driver */
+};
+
+static int grx500_pmac_tbl_write(struct gswip_priv *priv, unsigned int table,
+				 unsigned int addr, const u16 *val)
+{
+	u32 ctrl;
+	int err, i;
+
+	err = regmap_read_poll_timeout(priv->gswip, GRX500_PMAC_TBL_CTRL, ctrl,
+				       !(ctrl & GRX500_PMAC_TBL_CTRL_BAS),
+				       20, 50000);
+	if (err)
+		return err;
+
+	regmap_write(priv->gswip, GRX500_PMAC_TBL_ADDR, addr);
+	regmap_write(priv->gswip, GRX500_PMAC_TBL_CTRL,
+		     GRX500_PMAC_TBL_CTRL_OPMOD_WR |
+		     FIELD_PREP(GRX500_PMAC_TBL_CTRL_ADDR, table));
+	for (i = 0; i < 5; i++)
+		regmap_write(priv->gswip, GRX500_PMAC_TBL_VAL(i), val[i]);
+	regmap_set_bits(priv->gswip, GRX500_PMAC_TBL_CTRL,
+			GRX500_PMAC_TBL_CTRL_BAS);
+
+	return regmap_read_poll_timeout(priv->gswip, GRX500_PMAC_TBL_CTRL, ctrl,
+					!(ctrl & GRX500_PMAC_TBL_CTRL_BAS),
+					20, 50000);
+}
+
+/* Set up the PMAC (port 0) for the 8 byte PMAC header in both directions,
+ * see net/dsa/tag_gswip3.c.
+ */
+static int grx500_pmac_setup(struct gswip_priv *priv)
+{
+	u16 val[5];
+	int tc, flow, ch;
+	int err;
+
+	/* No parser result header in front of the frames to the CPU */
+	regmap_clear_bits(priv->gswip, GRX500_FDMA_PASR, GRX500_FDMA_PASR_CPU);
+
+	regmap_clear_bits(priv->gswip, GRX500_PMAC_CTRL_4,
+			  GRX500_PMAC_CTRL_4_FLAGEN);
+
+	/* Frames to the CPU: insert the PMAC header and use DMA RX channel 0
+	 * for all traffic classes.
+	 */
+	memset(val, 0, sizeof(val));
+	val[2] = GRX500_PMAC_EG_PMAC;
+	for (tc = 0; tc < GRX500_NUM_TC; tc++) {
+		for (flow = 0; flow < GRX500_NUM_FLOW_MSB; flow++) {
+			err = grx500_pmac_tbl_write(priv, GRX500_PMAC_TBL_EGCFG,
+						    GRX500_PMAC_EG_ADDR(GRX500_CPU_PORT,
+									tc, flow),
+						    val);
+			if (err)
+				return err;
+		}
+	}
+
+	/* Frames from the CPU carry a PMAC header with the port map; the
+	 * source port (the CPU port), sub interface and class come from the
+	 * all-zero default header. Discard frames with errors.
+	 */
+	memset(val, 0, sizeof(val));
+	val[4] = GRX500_PMAC_IG_PRESENT | GRX500_PMAC_IG_DEF_SPPID |
+		 GRX500_PMAC_IG_DEF_SUBIF | GRX500_PMAC_IG_DEF_CLASS_EN |
+		 GRX500_PMAC_IG_DEF_CLASS | GRX500_PMAC_IG_ERR_DISC;
+	for (ch = 0; ch < GRX500_PMAC_DMA_CHANNELS; ch++) {
+		err = grx500_pmac_tbl_write(priv, GRX500_PMAC_TBL_IGCFG, ch,
+					    val);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static int grx500_setup(struct dsa_switch *ds)
+{
+	struct gswip_priv *priv = ds->priv;
+	struct dsa_port *cpu_dp;
+	int err;
+
+	/* Software forwards frames of other stations through the CPU port. The
+	 * switch would learn their addresses there, and send what is meant for
+	 * them to the CPU instead of to the port they are on.
+	 */
+	dsa_switch_for_each_cpu_port(cpu_dp, ds)
+		regmap_set_bits(priv->gswip,
+				GSWIP_PCE_PCTRL_3p(cpu_dp->index),
+				GSWIP_PCE_PCTRL_3_LNDIS);
+
+	err = grx500_pmac_setup(priv);
+	if (err)
+		dev_err(priv->dev, "PMAC setup failed: %d\n", err);
+
+	return err;
+}
+
+static void grx500_phylink_get_caps(struct dsa_switch *ds, int port,
+				    struct phylink_config *config)
+{
+	switch (port) {
+	case 0:
+	case 2 ... 5:
+		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+			  config->supported_interfaces);
+		break;
+	case 1:
+		phy_interface_set_rgmii(config->supported_interfaces);
+		__set_bit(PHY_INTERFACE_MODE_MII,
+			  config->supported_interfaces);
+		__set_bit(PHY_INTERFACE_MODE_RMII,
+			  config->supported_interfaces);
+		break;
+	}
+
+	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
+		MAC_10 | MAC_100 | MAC_1000;
+}
+
+/* All GPHYs run the same firmware image, from a single copy in memory. */
+static int grx500_gphy_fw_load(struct gswip_priv *priv, const char *fw_name,
+			       dma_addr_t *dev_addr)
+{
+	struct device *dev = priv->dev;
+	const struct firmware *fw;
+	dma_addr_t dma_addr;
+	void *fw_addr;
+	int ret;
+
+	ret = request_firmware(&fw, fw_name, dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to load firmware %s\n",
+				     fw_name);
+
+	/* The GPHYs fetch the firmware from a contiguous memory area with a
+	 * 16 KiB aligned start address.
+	 */
+	fw_addr = dmam_alloc_coherent(dev, fw->size + GRX500_GPHY_FW_ALIGN,
+				      &dma_addr, GFP_KERNEL);
+	if (!fw_addr) {
+		release_firmware(fw);
+		return -ENOMEM;
+	}
+
+	fw_addr = PTR_ALIGN(fw_addr, GRX500_GPHY_FW_ALIGN);
+	*dev_addr = ALIGN(dma_addr, GRX500_GPHY_FW_ALIGN);
+	memcpy(fw_addr, fw->data, fw->size);
+	release_firmware(fw);
+
+	return 0;
+}
+
+static int grx500_gphy_start(struct gswip_priv *priv,
+			     struct gswip_gphy_fw *gphy, dma_addr_t fw_addr)
+{
+	int err;
+
+	err = reset_control_assert(gphy->reset);
+	if (err)
+		return err;
+
+	/* The configuration replaces the strapping pins of a discrete PHY, the
+	 * other register corrects the base frequency. The link does not come up
+	 * with their reset values.
+	 */
+	regmap_write(priv->mdio, gphy->fw_addr_offset + GRX500_TOP_GPHY_CFG,
+		     GRX500_TOP_GPHY_CFG_DEFAULT);
+	regmap_write(priv->mdio, gphy->fw_addr_offset + GRX500_TOP_GPHY_BFDEV,
+		     GRX500_TOP_GPHY_BFDEV_DEFAULT);
+	regmap_write(priv->mdio, gphy->fw_addr_offset + GRX500_TOP_GPHY_LBADR,
+		     lower_16_bits(fw_addr));
+	regmap_write(priv->mdio, gphy->fw_addr_offset + GRX500_TOP_GPHY_MBADR,
+		     upper_16_bits(fw_addr));
+
+	return reset_control_deassert(gphy->reset);
+}
+
+static int grx500_gphy_fw_init(struct gswip_priv *priv,
+			       struct device_node *gphy_fw_np)
+{
+	struct device *dev = priv->dev;
+	const char *fw_name;
+	dma_addr_t fw_addr;
+	int err, i = 0;
+
+	if (of_device_is_compatible(gphy_fw_np, "intel,grx500a1x-gphy-fw"))
+		fw_name = "lantiq/grx500_phy11g_a11.bin";
+	else if (of_device_is_compatible(gphy_fw_np, "intel,grx500a2x-gphy-fw"))
+		fw_name = "lantiq/grx500_phy11g_a21.bin";
+	else
+		return dev_err_probe(dev, -ENODEV,
+				     "unsupported GPHY firmware type\n");
+
+	priv->num_gphy_fw = of_get_available_child_count(gphy_fw_np);
+	if (!priv->num_gphy_fw)
+		return 0;
+
+	priv->gphy_fw = devm_kcalloc(dev, priv->num_gphy_fw,
+				     sizeof(*priv->gphy_fw), GFP_KERNEL);
+	if (!priv->gphy_fw)
+		return -ENOMEM;
+
+	for_each_available_child_of_node_scoped(gphy_fw_np, np) {
+		struct gswip_gphy_fw *gphy = &priv->gphy_fw[i++];
+		u32 n;
+
+		err = of_property_read_u32(np, "reg", &n);
+		if (err)
+			return err;
+		if (n < GRX500_GPHY_MIN || n > GRX500_GPHY_MAX)
+			return dev_err_probe(dev, -EINVAL,
+					     "invalid GPHY number %u\n", n);
+
+		gphy->fw_addr_offset = GRX500_TOP_GPHY_REGS(n);
+		gphy->fw_name = (char *)fw_name;
+		gphy->reset = of_reset_control_get_exclusive_by_index(np, 0);
+		if (IS_ERR(gphy->reset))
+			return dev_err_probe(dev, PTR_ERR(gphy->reset),
+					     "failed to get GPHY%u reset\n", n);
+	}
+
+	err = grx500_gphy_fw_load(priv, fw_name, &fw_addr);
+	if (err)
+		return err;
+
+	for (i = 0; i < priv->num_gphy_fw; i++) {
+		err = grx500_gphy_start(priv, &priv->gphy_fw[i], fw_addr);
+		if (err)
+			return dev_err_probe(dev, err, "failed to start GPHY\n");
+	}
+
+	/* Same as on xRX200: the PHYs need time after leaving reset before
+	 * they answer on MDIO.
+	 */
+	msleep(300);
+
+	return 0;
+}
+
+static void grx500_gphy_fw_remove(struct gswip_priv *priv)
+{
+	int i;
+
+	for (i = 0; i < priv->num_gphy_fw; i++) {
+		struct gswip_gphy_fw *gphy = &priv->gphy_fw[i];
+
+		if (IS_ERR_OR_NULL(gphy->reset))
+			continue;
+		reset_control_assert(gphy->reset);
+		reset_control_put(gphy->reset);
+	}
+}
+
+static const struct regmap_config grx500_sw_regmap_config = {
+	.name = "switch",
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_shift = REGMAP_UPSHIFT(2),
+	.max_register = GRX500_PMAC_TBL_CTRL,
+};
+
+static const struct regmap_config grx500_top_regmap_config = {
+	.name = "top",
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_shift = REGMAP_UPSHIFT(2),
+	.max_register = GRX500_TOP_GPHY_REGS(GRX500_GPHY_MAX) +
+			GRX500_TOP_GPHY_MBADR,
+};
+
+static const struct gswip_hw_info gswip_grx500 = {
+	.max_ports = 7,
+	.allowed_cpu_ports = BIT(GRX500_CPU_PORT),
+	.mdio_regs = &gswip_mdio_regs_grx500,
+	.mac = { -1, 0, 1, 2, 3, 4, 5 },
+	.cpu_port_pmac = true,
+	.mii_cfg = {
+		[0] = -1,
+		[1] = GRX500_TOP_MII_CFG1,
+		[2 ... 6] = -1,
+	},
+	.mii_pcdu = {
+		[0] = -1,
+		[1] = GRX500_TOP_MII_PCDU1,
+		[2 ... 6] = -1,
+	},
+	.setup = grx500_setup,
+	.phylink_get_caps = grx500_phylink_get_caps,
+	.pce_microcode = &gswip3_pce_microcode,
+	.pce_microcode_size = ARRAY_SIZE(gswip3_pce_microcode),
+	.tag_protocol = DSA_TAG_PROTO_GSWIP3,
+};
+
+static int grx500_gswip_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *gphy_fw_np;
+	struct gswip_priv *priv;
+	void __iomem *base;
+	struct clk *clk;
+	u32 version;
+	int err;
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	priv->dev = dev;
+	priv->hw_info = &gswip_grx500;
+
+	clk = devm_clk_get_optional_enabled(dev, NULL);
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk),
+				     "failed to enable the clock\n");
+
+	base = devm_platform_ioremap_resource_byname(pdev, "switch");
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+	priv->gswip = devm_regmap_init_mmio(dev, base,
+					    &grx500_sw_regmap_config);
+	if (IS_ERR(priv->gswip))
+		return PTR_ERR(priv->gswip);
+
+	/* MDIO master, xMII configuration and GPHY configuration all live in
+	 * the top level register block.
+	 */
+	base = devm_platform_ioremap_resource_byname(pdev, "top");
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+	priv->mdio = devm_regmap_init_mmio(dev, base,
+					   &grx500_top_regmap_config);
+	if (IS_ERR(priv->mdio))
+		return PTR_ERR(priv->mdio);
+	priv->mii = priv->mdio;
+
+	regmap_read(priv->gswip, GSWIP_VERSION, &version);
+	if (version != GSWIP_VERSION_3_0)
+		return dev_err_probe(dev, -ENODEV,
+				     "unknown GSWIP version: 0x%x\n", version);
+
+	gphy_fw_np = of_get_child_by_name(dev->of_node, "gphy-fw");
+	if (gphy_fw_np) {
+		err = grx500_gphy_fw_init(priv, gphy_fw_np);
+		of_node_put(gphy_fw_np);
+		if (err)
+			goto err_gphy;
+	}
+
+	err = gswip_probe_common(priv, version);
+	if (err)
+		goto err_gphy;
+
+	platform_set_drvdata(pdev, priv);
+
+	return 0;
+
+err_gphy:
+	grx500_gphy_fw_remove(priv);
+	return err;
+}
+
+static void grx500_gswip_remove(struct platform_device *pdev)
+{
+	struct gswip_priv *priv = platform_get_drvdata(pdev);
+
+	if (!priv)
+		return;
+
+	dsa_unregister_switch(priv->ds);
+	grx500_gphy_fw_remove(priv);
+}
+
+static void grx500_gswip_shutdown(struct platform_device *pdev)
+{
+	struct gswip_priv *priv = platform_get_drvdata(pdev);
+
+	if (!priv)
+		return;
+
+	dsa_switch_shutdown(priv->ds);
+
+	platform_set_drvdata(pdev, NULL);
+}
+
+static const struct of_device_id grx500_gswip_of_match[] = {
+	{ .compatible = "intel,grx500-gswip" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, grx500_gswip_of_match);
+
+static struct platform_driver grx500_gswip_driver = {
+	.probe = grx500_gswip_probe,
+	.remove = grx500_gswip_remove,
+	.shutdown = grx500_gswip_shutdown,
+	.driver = {
+		.name = "gswip-grx500",
+		.of_match_table = grx500_gswip_of_match,
+	},
+};
+module_platform_driver(grx500_gswip_driver);
+
+MODULE_FIRMWARE("lantiq/grx500_phy11g_a11.bin");
+MODULE_FIRMWARE("lantiq/grx500_phy11g_a21.bin");
+MODULE_DESCRIPTION("Intel GRX500 GSWIP-L switch driver");
+MODULE_LICENSE("GPL");
