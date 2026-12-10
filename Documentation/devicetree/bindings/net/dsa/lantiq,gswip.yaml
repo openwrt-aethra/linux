@@ -19,6 +19,8 @@ maintainers:
 properties:
   compatible:
     enum:
+      - intel,grx500-gswip
+      - intel,grx500-gswip-r
       - intel,gsw150
       - lantiq,peb7084
       - lantiq,xrx200-gswip
@@ -35,15 +37,29 @@ properties:
     maxItems: 3
 
   reg-names:
-    items:
-      - const: switch
-      - const: mdio
-      - const: mii
+    oneOf:
+      - items:
+          - const: switch
+          - const: mdio
+          - const: mii
+      - items:
+          - const: switch
+          - const: top
 
   reset-gpios:
     maxItems: 1
     description:
       GPIO connected to the hardware reset input of a standalone switch.
+
+  clocks:
+    maxItems: 1
+    description: Gate of the clock of a switch of the GRX500
+
+  intel,chiptop:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Syscon of the chip top level registers, which connect the WAN port of the
+      GRX500 to either GPHY6F or the RGMII pads.
 
   mdio:
     $ref: /schemas/net/mdio.yaml#
@@ -65,10 +81,16 @@ properties:
       compatible:
         items:
           - enum:
+              - intel,grx500a1x-gphy-fw
+              - intel,grx500a2x-gphy-fw
               - lantiq,xrx200-gphy-fw
               - lantiq,xrx300-gphy-fw
               - lantiq,xrx330-gphy-fw
           - const: lantiq,gphy-fw
+
+      firmware-name:
+        maxItems: 1
+        description: Firmware of the PHYs instead of the default one
 
       lantiq,rcu:
         $ref: /schemas/types.yaml#/definitions/phandle
@@ -85,7 +107,8 @@ properties:
             minimum: 0
             maximum: 255
             description:
-              Offset of the GPHY firmware register in the RCU register range
+              Offset of the GPHY firmware register in the RCU register range,
+              or the number of the GPHY (2 to 6, 6 being GPHY6F) on GRX500
 
           resets:
             items:
@@ -100,7 +123,21 @@ properties:
 
     required:
       - compatible
-      - lantiq,rcu
+
+    if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - lantiq,xrx200-gphy-fw
+              - lantiq,xrx300-gphy-fw
+              - lantiq,xrx330-gphy-fw
+    then:
+      required:
+        - lantiq,rcu
+    else:
+      properties:
+        lantiq,rcu: false
 
     additionalProperties: false
 
@@ -116,7 +153,9 @@ patternProperties:
 
         properties:
           reg:
-            maximum: 6
+            description:
+              Number of the port inside the switch. The Lantiq GSWIP
+              versions have 7 ports, the GSWIP 3.0 of the GRX500 has 16.
           maxlinear,slew-rate-txc:
             $ref: /schemas/types.yaml#/definitions/uint32
             enum: [0, 1]
@@ -179,16 +218,93 @@ allOf:
         reg:
           minItems: 3
           maxItems: 3
+        reg-names:
+          minItems: 3
         mdio:
           required:
             - compatible
         reset-gpios: false
-    else:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - intel,grx500-gswip
+              - intel,grx500-gswip-r
+    then:
+      properties:
+        reg:
+          minItems: 2
+          maxItems: 2
+        reg-names:
+          maxItems: 2
+        reset-gpios: false
+      patternProperties:
+        "^(ethernet-)?ports$":
+          patternProperties:
+            "^(ethernet-)?port@":
+              properties:
+                reg:
+                  maximum: 15
+      required:
+        - reg-names
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - intel,grx500-gswip
+                - intel,grx500-gswip-r
+    then:
+      patternProperties:
+        "^(ethernet-)?ports$":
+          patternProperties:
+            "^(ethernet-)?port@":
+              properties:
+                reg:
+                  maximum: 6
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - intel,grx500-gswip
+                - intel,grx500-gswip-r
+                - lantiq,xrx200-gswip
+                - lantiq,xrx300-gswip
+                - lantiq,xrx330-gswip
+    then:
       properties:
         reg:
           maxItems: 1
         reg-names: false
         gphy-fw: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: intel,grx500-gswip-r
+    then:
+      properties:
+        gphy-fw: false
+      required:
+        - intel,chiptop
+    else:
+      properties:
+        intel,chiptop: false
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - intel,grx500-gswip
+                - intel,grx500-gswip-r
+    then:
+      properties:
+        clocks: false
 
 unevaluatedProperties: false
 
@@ -383,6 +499,146 @@ examples:
                         };
                     };
                 };
+            };
+        };
+    };
+
+  - |
+    switch@1c000000 {
+        compatible = "intel,grx500-gswip";
+        reg = <0x1c000000 0x3c00>, <0x1c003c00 0x400>;
+        reg-names = "switch", "top";
+
+        ports {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            port@0 {
+                reg = <0>;
+                phy-mode = "internal";
+                ethernet = <&eth0>;
+
+                fixed-link {
+                    speed = <1000>;
+                    full-duplex;
+                };
+            };
+
+            port@2 {
+                reg = <2>;
+                label = "lan1";
+                phy-mode = "internal";
+                phy-handle = <&gphy2>;
+            };
+        };
+
+        mdio {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            gphy2: ethernet-phy@2 {
+                reg = <2>;
+            };
+        };
+
+        gphy-fw {
+            #address-cells = <1>;
+            #size-cells = <0>;
+            compatible = "intel,grx500a2x-gphy-fw", "lantiq,gphy-fw";
+
+            gphy@2 {
+                reg = <2>;
+                resets = <&rcu_reset0 29 28>;
+                reset-names = "gphy";
+            };
+        };
+    };
+
+  - |
+    /*
+     * The GRX500 has two switch IPs.  The GSWIP-L drives the LAN ports, the
+     * GSWIP-R the WAN port, whose external PHY sits on its MDIO bus.  Both
+     * are reached through the DMA engine of their port 0.
+     */
+    grx500_eth: ethernet@1c100000 {
+        compatible = "intel,grx500-eth";
+        reg = <0x1c100000 0x1000>, <0x1c200000 0x1000>;
+        reg-names = "tx", "rx";
+        interrupts = <67>, <68>;
+        interrupt-names = "tx", "rx";
+    };
+
+    switch@1c000000 {
+        compatible = "intel,grx500-gswip";
+        reg = <0x1c000000 0x3c00>, <0x1c003c00 0x400>;
+        reg-names = "switch", "top";
+
+        mdio {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            grx500_gphy2: ethernet-phy@2 {
+                reg = <2>;
+            };
+        };
+
+        gphy-fw {
+            compatible = "intel,grx500a2x-gphy-fw", "lantiq,gphy-fw";
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            gphy@2 {
+                reg = <2>;
+            };
+        };
+
+        ports {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            port@0 {
+                reg = <0>;
+                phy-mode = "internal";
+                ethernet = <&grx500_eth>;
+                fixed-link {
+                    speed = <1000>;
+                    full-duplex;
+                };
+            };
+
+            port@2 {
+                reg = <2>;
+                label = "lan1";
+                phy-mode = "internal";
+                phy-handle = <&grx500_gphy2>;
+            };
+        };
+    };
+
+    switch@1a000000 {
+        compatible = "intel,grx500-gswip-r";
+        reg = <0x1a000000 0x3c00>, <0x1a003c00 0x400>;
+        reg-names = "switch", "top";
+        intel,chiptop = <&chiptop>;
+
+        mdio {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            grx500_gphy6: ethernet-phy@1 {
+                reg = <1>;
+            };
+        };
+
+        ports {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            port@f {
+                reg = <15>;
+                label = "wan";
+                phy-mode = "internal";
+                phy-handle = <&grx500_gphy6>;
             };
         };
     };
