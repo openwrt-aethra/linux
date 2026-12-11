@@ -12,7 +12,9 @@ maintainers:
 
 properties:
   compatible:
-    const: intel,lgm-ssoled
+    enum:
+      - intel,grx500-ssoled
+      - intel,lgm-ssoled
 
   reg:
     maxItems: 1
