@@ -890,7 +890,7 @@ static int pinbank_probe(struct eqbr_pinctrl_drv_data *drvdata)
 	struct device_node *np_gpio;
 	struct eqbr_gpio_ctrl *gctrls;
 	struct eqbr_pin_bank *banks;
-	int i, nr_gpio;
+	int i, nr_gpio, ret;
 
 	/* Count gpio bank number */
 	nr_gpio = 0;
@@ -921,7 +921,11 @@ static int pinbank_probe(struct eqbr_pinctrl_drv_data *drvdata)
 		if (!eqbr_is_own_bank(dev, np_gpio))
 			continue;
 
-		pinbank_init(np_gpio, drvdata, banks + i, i);
+		ret = pinbank_init(np_gpio, drvdata, banks + i, i);
+		if (ret) {
+			of_node_put(np_gpio);
+			return ret;
+		}
 
 		gctrls[i].fwnode = of_fwnode_handle(np_gpio);
 		gctrls[i].bank = banks + i;
