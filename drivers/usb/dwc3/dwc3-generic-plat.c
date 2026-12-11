@@ -7,12 +7,19 @@
  * Inspired by dwc3-qcom.c and dwc3-of-simple.c
  */
 
+#include <linux/bits.h>
 #include <linux/clk.h>
+#include <linux/mfd/syscon.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/usb/otg.h>
 #include "glue.h"
+
+#define GRX500_USB_CFG_SLAVE_BIG_ENDIAN	BIT(9)
+#define GRX500_USB_CFG_HOST_BIG_ENDIAN	BIT(10)
 
 struct dwc3_generic {
 	struct device		*dev;
@@ -24,6 +31,40 @@ struct dwc3_generic {
 
 #define to_dwc3_generic(d) container_of((d), struct dwc3_generic, dwc)
 
+struct dwc3_generic_config {
+	int (*init)(struct dwc3_generic *dwc3g);
+};
+
+/*
+ * The chiptop syscon selects the byte order of the AXI slave (register) and
+ * host (DMA) ports of each controller. The registers must be accessed in
+ * little endian mode, while the DMA port must be in big endian mode: in
+ * little endian mode the controller fetches its data structures byte swapped
+ * and stops with a host system error.
+ */
+static int dwc3_grx500_init(struct dwc3_generic *dwc3g)
+{
+	struct device *dev = dwc3g->dev;
+	struct regmap *chiptop;
+	unsigned int offset;
+
+	chiptop = syscon_regmap_lookup_by_phandle_args(dev->of_node,
+						       "intel,chiptop", 1,
+						       &offset);
+	if (IS_ERR(chiptop))
+		return dev_err_probe(dev, PTR_ERR(chiptop),
+				     "failed to get chiptop syscon\n");
+
+	return regmap_update_bits(chiptop, offset,
+				  GRX500_USB_CFG_SLAVE_BIG_ENDIAN |
+				  GRX500_USB_CFG_HOST_BIG_ENDIAN,
+				  GRX500_USB_CFG_HOST_BIG_ENDIAN);
+}
+
+static const struct dwc3_generic_config grx500_config = {
+	.init = dwc3_grx500_init,
+};
+
 static void dwc3_generic_reset_control_assert(void *data)
 {
 	reset_control_assert(data);
@@ -31,6 +72,7 @@ static void dwc3_generic_reset_control_assert(void *data)
 
 static int dwc3_generic_probe(struct platform_device *pdev)
 {
+	const struct dwc3_generic_config *config;
 	struct dwc3_probe_data probe_data = {};
 	struct device *dev = &pdev->dev;
 	struct dwc3_generic *dwc3g;
@@ -79,6 +121,13 @@ static int dwc3_generic_probe(struct platform_device *pdev)
 		ret = devm_regulator_get_enable_optional(dev, "vbus");
 		if (ret && ret != -ENODEV)
 			return dev_err_probe(dev, ret, "failed to enable VBUS\n");
+	}
+
+	config = device_get_match_data(dev);
+	if (config && config->init) {
+		ret = config->init(dwc3g);
+		if (ret)
+			return ret;
 	}
 
 	dwc3g->dwc.dev = dev;
@@ -153,6 +202,7 @@ static const struct dev_pm_ops dwc3_generic_dev_pm_ops = {
 };
 
 static const struct of_device_id dwc3_generic_of_match[] = {
+	{ .compatible = "intel,grx500-dwc3", .data = &grx500_config },
 	{ .compatible = "spacemit,k1-dwc3", },
 	{ /* sentinel */ }
 };
