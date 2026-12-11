@@ -865,6 +865,25 @@ static int pinbank_init(struct device_node *np,
 	return ret;
 }
 
+/*
+ * A GPIO bank is a node called "gpio" whose ranges are on this pin controller.
+ * Other GPIO controllers in the system may carry the same name.
+ */
+static bool eqbr_is_own_bank(struct device *dev, struct device_node *np)
+{
+	struct of_phandle_args spec;
+	bool own;
+
+	if (!of_device_is_available(np) ||
+	    of_parse_phandle_with_fixed_args(np, "gpio-ranges", 3, 0, &spec))
+		return false;
+
+	own = spec.np == dev->of_node;
+	of_node_put(spec.np);
+
+	return own;
+}
+
 static int pinbank_probe(struct eqbr_pinctrl_drv_data *drvdata)
 {
 	struct device *dev = drvdata->dev;
@@ -876,7 +895,7 @@ static int pinbank_probe(struct eqbr_pinctrl_drv_data *drvdata)
 	/* Count gpio bank number */
 	nr_gpio = 0;
 	for_each_node_by_name(np_gpio, "gpio") {
-		if (of_device_is_available(np_gpio))
+		if (eqbr_is_own_bank(dev, np_gpio))
 			nr_gpio++;
 	}
 
@@ -899,7 +918,7 @@ static int pinbank_probe(struct eqbr_pinctrl_drv_data *drvdata)
 	/* Initialize Pin bank */
 	i = 0;
 	for_each_node_by_name(np_gpio, "gpio") {
-		if (!of_device_is_available(np_gpio))
+		if (!eqbr_is_own_bank(dev, np_gpio))
 			continue;
 
 		pinbank_init(np_gpio, drvdata, banks + i, i);
