@@ -14,12 +14,12 @@ config LEDS_BCM63138
 
 config LEDS_LGM
        tristate "LED support for LGM SoC series"
-       depends on X86 || COMPILE_TEST
+       depends on X86 || MACH_INTEL_GRX500 || COMPILE_TEST
        depends on GPIOLIB && LEDS_CLASS && MFD_SYSCON && OF
        help
          This option enables support for LEDs connected to GPIO lines on
-         Lightning Mountain (LGM) SoC. Lightning Mountain is a AnyWAN
-         gateway-on-a-chip SoC to be shipped on mid and high end home
+         Lightning Mountain (LGM) and GRX500 SoCs. Lightning Mountain is a
+         AnyWAN gateway-on-a-chip SoC to be shipped on mid and high end home
          gateways and routers.
 
          These LEDs are driven by a Serial Shift Output (SSO) controller.

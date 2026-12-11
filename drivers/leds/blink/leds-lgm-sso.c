@@ -58,7 +58,6 @@
 #define MAX_FREQ_RANK			10
 #define DEF_GPTC_CLK_RATE		200000000
 #define SSO_DEF_BRIGHTNESS		LED_HALF
-#define DATA_CLK_EDGE			0 /* 0-rising, 1-falling */
 
 static const u32 freq_div_tbl[] = {4000, 2000, 1000, 800};
 static const int freq_tbl[] = {2, 4, 8, 10, 50000, 100000, 200000, 250000};
@@ -99,6 +98,11 @@ enum {
 	CLK_SRC_FPID = 0,
 	CLK_SRC_GPTC = 1,
 	CLK_SRC_GPTC_HS = 2,
+};
+
+struct sso_led_soc_data {
+	/* Shift clock edge on which the data changes: 0-rising, 1-falling */
+	int data_clk_edge;
 };
 
 struct sso_led_priv;
@@ -809,6 +813,7 @@ static int sso_led_dt_parse(struct sso_led_priv *priv)
 
 static int sso_probe_gpios(struct sso_led_priv *priv)
 {
+	const struct sso_led_soc_data *soc_data;
 	struct device *dev = priv->dev;
 	int ret;
 
@@ -822,7 +827,8 @@ static int sso_probe_gpios(struct sso_led_priv *priv)
 				     &priv->gpio.freq))
 		priv->gpio.freq = 0;
 
-	priv->gpio.edge = DATA_CLK_EDGE;
+	soc_data = device_get_match_data(dev);
+	priv->gpio.edge = soc_data->data_clk_edge;
 	priv->gpio.shift_clk_freq = shift_clk_freq_tbl[0];
 
 	ret = sso_gpio_hw_init(priv);
@@ -874,7 +880,7 @@ static int intel_sso_led_probe(struct platform_device *pdev)
 
 	priv->fpid_clkrate = clk_get_rate(priv->clocks[1].clk);
 
-	priv->mmap = syscon_node_to_regmap(dev->of_node);
+	priv->mmap = device_node_to_regmap(dev->of_node);
 	if (IS_ERR(priv->mmap)) {
 		dev_err(dev, "Failed to map iomem!\n");
 		return PTR_ERR(priv->mmap);
@@ -911,8 +917,17 @@ static void intel_sso_led_remove(struct platform_device *pdev)
 	}
 }
 
+static const struct sso_led_soc_data grx500_sso_data = {
+	.data_clk_edge = 1,
+};
+
+static const struct sso_led_soc_data lgm_sso_data = {
+	.data_clk_edge = 0,
+};
+
 static const struct of_device_id of_sso_led_match[] = {
-	{ .compatible = "intel,lgm-ssoled" },
+	{ .compatible = "intel,grx500-ssoled", .data = &grx500_sso_data },
+	{ .compatible = "intel,lgm-ssoled", .data = &lgm_sso_data },
 	{}
 };
 
