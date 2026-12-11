@@ -9,7 +9,9 @@
 
 #include <linux/clk.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/usb/otg.h>
 #include "glue.h"
 
 struct dwc3_generic {
@@ -71,6 +73,14 @@ static int dwc3_generic_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to get clocks\n");
 
 	dwc3g->num_clocks = ret;
+
+	/* A port with another role must not drive VBUS all the time */
+	if (usb_get_dr_mode(dev) == USB_DR_MODE_HOST) {
+		ret = devm_regulator_get_enable_optional(dev, "vbus");
+		if (ret && ret != -ENODEV)
+			return dev_err_probe(dev, ret, "failed to enable VBUS\n");
+	}
+
 	dwc3g->dwc.dev = dev;
 	probe_data.dwc = &dwc3g->dwc;
 	probe_data.res = res;
