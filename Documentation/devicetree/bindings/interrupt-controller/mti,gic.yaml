@@ -20,6 +20,9 @@ properties:
   compatible:
     const: mti,gic
 
+  "#address-cells":
+    const: 0
+
   "#interrupt-cells":
     const: 3
     description: |
