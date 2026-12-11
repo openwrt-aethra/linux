@@ -823,7 +823,7 @@ static int sso_probe_gpios(struct sso_led_priv *priv)
 		priv->gpio.freq = 0;
 
 	priv->gpio.edge = DATA_CLK_EDGE;
-	priv->gpio.shift_clk_freq = -1;
+	priv->gpio.shift_clk_freq = shift_clk_freq_tbl[0];
 
 	ret = sso_gpio_hw_init(priv);
 	if (ret)
