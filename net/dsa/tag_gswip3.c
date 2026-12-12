@@ -10,6 +10,9 @@
 
 #include <linux/bitfield.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/skbuff.h>
 #include <linux/unaligned.h>
 #include <net/dsa.h>
@@ -19,7 +22,21 @@
 #define GSWIP3_NAME			"gswip3"
 #define GSWIP3_HEADER_LEN		8
 
-/* TX (CPU to switch) header, byte 3 */
+/* TX (CPU to switch) header, byte 0: compute the TCP or UDP checksum, and the
+ * offset of the IP header from the start of this header
+ */
+#define GSWIP3_TX_CSUM_EN		BIT(7)
+#define GSWIP3_TX_IP_OFFSET		GENMASK(5, 0)
+/* TX header, byte 1: the offset of the TCP or UDP header from the start of the
+ * IP header in units of 4 bytes, and the protocols
+ */
+#define GSWIP3_TX_L4_OFFSET		GENMASK(7, 3)
+#define GSWIP3_TX_L4_TYPE		GENMASK(2, 0)
+#define  GSWIP3_TX_L4_TYPE_TCP_IPV4	0
+#define  GSWIP3_TX_L4_TYPE_UDP_IPV4	1
+#define  GSWIP3_TX_L4_TYPE_TCP_IPV6	2
+#define  GSWIP3_TX_L4_TYPE_UDP_IPV6	3
+/* TX header, byte 3 */
 #define GSWIP3_TX_PORT_MAP_EN		BIT(7)
 /* TX header, bytes 6 and 7: big endian port map */
 #define GSWIP3_TX_PORT_MAP		6
@@ -27,10 +44,77 @@
 /* RX (switch to CPU) header, byte 2 */
 #define GSWIP3_RX_SPPID			GENMASK(7, 4)
 
+/* Fill in the first two bytes of the header to let the PMAC compute the TCP or
+ * UDP checksum. Returns false if the PMAC cannot do it for this frame.
+ */
+static bool gswip3_tx_csum(const struct sk_buff *skb, u8 *hdr)
+{
+	unsigned int ip_off = skb_network_offset(skb) + GSWIP3_HEADER_LEN;
+	unsigned int l4_off = skb_checksum_start_offset(skb) -
+			      skb_network_offset(skb);
+	u8 proto, type;
+	bool ipv6;
+
+	if (!FIELD_FIT(GSWIP3_TX_IP_OFFSET, ip_off))
+		return false;
+
+	switch (vlan_get_protocol(skb)) {
+	case htons(ETH_P_IP):
+		if (l4_off != sizeof(struct iphdr))
+			return false;
+		proto = ip_hdr(skb)->protocol;
+		ipv6 = false;
+		break;
+	case htons(ETH_P_IPV6):
+		if (l4_off != sizeof(struct ipv6hdr))
+			return false;
+		proto = ipv6_hdr(skb)->nexthdr;
+		ipv6 = true;
+		break;
+	default:
+		return false;
+	}
+
+	switch (proto) {
+	case IPPROTO_TCP:
+		type = ipv6 ? GSWIP3_TX_L4_TYPE_TCP_IPV6 :
+			      GSWIP3_TX_L4_TYPE_TCP_IPV4;
+		break;
+	case IPPROTO_UDP:
+		type = ipv6 ? GSWIP3_TX_L4_TYPE_UDP_IPV6 :
+			      GSWIP3_TX_L4_TYPE_UDP_IPV4;
+		break;
+	default:
+		return false;
+	}
+
+	hdr[0] = GSWIP3_TX_CSUM_EN | FIELD_PREP(GSWIP3_TX_IP_OFFSET, ip_off);
+	hdr[1] = FIELD_PREP(GSWIP3_TX_L4_OFFSET, l4_off / 4) |
+		 FIELD_PREP(GSWIP3_TX_L4_TYPE, type);
+
+	return true;
+}
+
 static struct sk_buff *gswip3_tag_xmit(struct sk_buff *skb,
 				       struct net_device *dev)
 {
+	u8 csum[2] = {};
 	u8 *hdr;
+
+	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+		if (gswip3_tx_csum(skb, csum)) {
+			unsigned int off = skb_checksum_start_offset(skb) +
+					   skb->csum_offset;
+
+			/* The PMAC includes the checksum field in the sum */
+			if (skb_ensure_writable(skb, off + sizeof(__sum16)))
+				return NULL;
+			*(__sum16 *)(skb->data + off) = 0;
+			skb->ip_summed = CHECKSUM_NONE;
+		} else if (skb_checksum_help(skb)) {
+			return NULL;
+		}
+	}
 
 	/* The switch strips the header, pad what remains to the minimum
 	 * Ethernet frame size.
@@ -40,6 +124,7 @@ static struct sk_buff *gswip3_tag_xmit(struct sk_buff *skb,
 
 	hdr = skb_push(skb, GSWIP3_HEADER_LEN);
 	memset(hdr, 0, GSWIP3_HEADER_LEN);
+	memcpy(hdr, csum, sizeof(csum));
 	hdr[3] = GSWIP3_TX_PORT_MAP_EN;
 	put_unaligned_be16(dsa_xmit_port_mask(skb, dev),
 			   &hdr[GSWIP3_TX_PORT_MAP]);
