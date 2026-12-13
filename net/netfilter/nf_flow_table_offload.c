@@ -237,8 +237,7 @@ static int flow_offload_eth_src(struct net *net,
 	const struct flow_offload_tuple *other_tuple, *this_tuple;
 	struct net_device *dev = NULL;
 	const unsigned char *addr;
-	u32 mask, val;
-	u16 val16;
+	u32 mask, val = 0;
 
 	if (!entry0 || !entry1)
 		return -E2BIG;
@@ -261,9 +260,9 @@ static int flow_offload_eth_src(struct net *net,
 		return -EOPNOTSUPP;
 	}
 
-	mask = ~0xffff0000;
-	memcpy(&val16, addr, 2);
-	val = val16 << 16;
+	/* The last two bytes of the word at offset 4 */
+	mask = ~(__force u32)htonl(0x0000ffff);
+	memcpy((u8 *)&val + 2, addr, 2);
 	flow_offload_mangle(entry0, FLOW_ACT_MANGLE_HDR_TYPE_ETH, 4,
 			    &val, &mask);
 
@@ -291,7 +290,6 @@ static int flow_offload_eth_dst(struct net *net,
 	const void *daddr;
 	u32 mask, val;
 	u8 nud_state;
-	u16 val16;
 
 	if (!entry0 || !entry1)
 		return -E2BIG;
@@ -328,9 +326,10 @@ static int flow_offload_eth_dst(struct net *net,
 	flow_offload_mangle(entry0, FLOW_ACT_MANGLE_HDR_TYPE_ETH, 0,
 			    &val, &mask);
 
-	mask = ~0x0000ffff;
-	memcpy(&val16, ha + 4, 2);
-	val = val16;
+	/* The first two bytes of the word at offset 4 */
+	mask = ~(__force u32)htonl(0xffff0000);
+	val = 0;
+	memcpy(&val, ha + 4, 2);
 	flow_offload_mangle(entry1, FLOW_ACT_MANGLE_HDR_TYPE_ETH, 4,
 			    &val, &mask);
 
