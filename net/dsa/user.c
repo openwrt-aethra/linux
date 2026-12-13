@@ -1724,10 +1724,15 @@ static int dsa_user_setup_ft_block(struct dsa_switch *ds, int port,
 {
 	struct net_device *conduit = dsa_port_to_conduit(dsa_to_port(ds, port));
 
-	if (!conduit->netdev_ops->ndo_setup_tc)
-		return -EOPNOTSUPP;
+	if (conduit->netdev_ops->ndo_setup_tc)
+		return conduit->netdev_ops->ndo_setup_tc(conduit, TC_SETUP_FT,
+							 type_data);
 
-	return conduit->netdev_ops->ndo_setup_tc(conduit, TC_SETUP_FT, type_data);
+	/* The flow table can also be a part of the switch */
+	if (ds->ops->port_setup_tc)
+		return ds->ops->port_setup_tc(ds, port, TC_SETUP_FT, type_data);
+
+	return -EOPNOTSUPP;
 }
 
 static int dsa_user_setup_tc(struct net_device *dev, enum tc_setup_type type,
