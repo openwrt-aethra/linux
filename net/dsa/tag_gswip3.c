@@ -9,6 +9,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/dsa/gswip3.h>
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
 #include <linux/ip.h>
@@ -148,12 +149,34 @@ static struct sk_buff *gswip3_tag_rcv(struct sk_buff *skb,
 
 	port = FIELD_GET(GSWIP3_RX_SPPID, hdr[2]);
 	skb->dev = dsa_conduit_find_user(dev, 0, port);
-	if (!skb->dev)
-		return NULL;
+	if (!skb->dev) {
+		struct gswip3_tagger_data *data = dev->dsa_ptr->ds->tagger_data;
+
+		/* Received by a port of the other switch, which passed the
+		 * frame to this one
+		 */
+		skb->dev = rcu_dereference(data->remote_user[port]);
+		if (!skb->dev)
+			return NULL;
+	}
 
 	skb_pull_rcsum(skb, GSWIP3_HEADER_LEN);
 
 	return skb;
+}
+
+static int gswip3_tag_connect(struct dsa_switch *ds)
+{
+	ds->tagger_data = kzalloc(sizeof(struct gswip3_tagger_data),
+				  GFP_KERNEL);
+
+	return ds->tagger_data ? 0 : -ENOMEM;
+}
+
+static void gswip3_tag_disconnect(struct dsa_switch *ds)
+{
+	kfree(ds->tagger_data);
+	ds->tagger_data = NULL;
 }
 
 static const struct dsa_device_ops gswip3_netdev_ops = {
@@ -161,6 +184,8 @@ static const struct dsa_device_ops gswip3_netdev_ops = {
 	.proto = DSA_TAG_PROTO_GSWIP3,
 	.xmit = gswip3_tag_xmit,
 	.rcv = gswip3_tag_rcv,
+	.connect = gswip3_tag_connect,
+	.disconnect = gswip3_tag_disconnect,
 	.needed_headroom = GSWIP3_HEADER_LEN,
 	.promisc_on_conduit = true,
 };
