@@ -6,11 +6,15 @@
  * one per direction, which move frames between memory and the PMAC on port 0 of
  * the switch. The frames carry the 8 byte PMAC header in both directions, which
  * is handled by the DSA tagger of the switch, see net/dsa/tag_gswip3.c.
+ *
+ * Channel 0 carries the traffic of the CPU. The other channels can connect the
+ * two switches to each other, see grx500_eth_link_create().
  */
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/dsa/grx500_eth.h>
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
 #include <linux/interrupt.h>
@@ -41,6 +45,8 @@
 /* Channel number the PMAC uses for this channel, for the channels 0 to 7 */
 #define  DMA_CCTRL_CLASS		GENMASK(11, 9)
 #define  DMA_CCTRL_TXWGT		GENMASK(17, 16)
+/* The ring is shared with an RX channel, which fills the descriptors */
+#define  DMA_CCTRL_P2PCPY		BIT(24)
 #define DMA_CDBA			0x20
 #define DMA_CDLEN			0x24
 #define DMA_CIS				0x28
@@ -51,6 +57,7 @@
 #define  DMA_CI_CHOFF			BIT(4)
 #define  DMA_CI_RDERR			BIT(5)
 #define  DMA_CI_ALL			GENMASK(5, 1)
+#define DMA_CGBL			0x30
 #define DMA_PS				0x40
 #define DMA_PCTRL			0x44
 #define  DMA_PCTRL_RXBL			GENMASK(3, 2)
@@ -83,6 +90,11 @@
 #define GRX500_ETH_DMA_ALIGN		8
 /* Buffer for the headers of a frame with fragments */
 #define GRX500_ETH_TX_HDR_SIZE		256
+#define GRX500_ETH_LINK_RING_SIZE	128
+#define GRX500_ETH_LINK_BUF_SIZE	2048
+#define GRX500_ETH_LINK_BUF_PER_PAGE	(PAGE_SIZE / GRX500_ETH_LINK_BUF_SIZE)
+#define GRX500_ETH_LINK_PAGES		(GRX500_ETH_LINK_RING_SIZE / \
+					 GRX500_ETH_LINK_BUF_PER_PAGE)
 #define GRX500_ETH_RX_HEADROOM		(NET_SKB_PAD + NET_IP_ALIGN)
 #define GRX500_ETH_RX_BUF_SIZE		(PAGE_SIZE - GRX500_ETH_RX_HEADROOM - \
 					 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
@@ -115,6 +127,16 @@ struct grx500_eth_dma {
 	spinlock_t lock;	/* protects the channel select register */
 	const char *irq_name;
 	int irq;
+};
+
+struct grx500_eth_link {
+	struct grx500_eth *from;
+	struct grx500_eth *to;
+	unsigned int chan;
+	struct grx500_eth_desc *desc;
+	dma_addr_t desc_dma;
+	void *buf[GRX500_ETH_LINK_PAGES];
+	dma_addr_t buf_dma[GRX500_ETH_LINK_PAGES];
 };
 
 struct grx500_eth {
@@ -261,7 +283,8 @@ static int grx500_dma_ctrl_init(struct grx500_eth *eth,
 }
 
 static int grx500_dma_chan_init(struct grx500_eth_dma *dma, unsigned int chan,
-				struct grx500_eth_ring *ring, bool tx)
+				dma_addr_t desc_dma, unsigned int num_desc,
+				u32 cctrl)
 {
 	u32 val;
 	int err;
@@ -273,13 +296,12 @@ static int grx500_dma_chan_init(struct grx500_eth_dma *dma, unsigned int chan,
 	if (err)
 		return err;
 
-	grx500_dma_chan_write(dma, chan, DMA_CDBA, ring->desc_dma);
-	grx500_dma_chan_write(dma, chan, DMA_CDLEN, GRX500_ETH_RING_SIZE);
+	grx500_dma_chan_write(dma, chan, DMA_CDBA, desc_dma);
+	grx500_dma_chan_write(dma, chan, DMA_CDLEN, num_desc);
 	grx500_dma_chan_write(dma, chan, DMA_CIE, DMA_CI_DESCPT);
 	grx500_dma_chan_write(dma, chan, DMA_CCTRL,
 			      FIELD_PREP(DMA_CCTRL_TXWGT, 1) |
-			      FIELD_PREP(DMA_CCTRL_CLASS, chan) |
-			      (tx ? DMA_CCTRL_DIR_TX : 0));
+			      FIELD_PREP(DMA_CCTRL_CLASS, chan) | cctrl);
 
 	return 0;
 }
@@ -691,11 +713,13 @@ static int grx500_eth_open(struct net_device *ndev)
 	eth->tx_ring.tail = 0;
 
 	err = grx500_dma_chan_init(&eth->dma_rx, GRX500_ETH_CHAN,
-				   &eth->rx_ring, false);
+				   eth->rx_ring.desc_dma, GRX500_ETH_RING_SIZE,
+				   0);
 	if (err)
 		goto err_free;
 	err = grx500_dma_chan_init(&eth->dma_tx, GRX500_ETH_CHAN,
-				   &eth->tx_ring, true);
+				   eth->tx_ring.desc_dma, GRX500_ETH_RING_SIZE,
+				   DMA_CCTRL_DIR_TX);
 	if (err)
 		goto err_free;
 
@@ -719,16 +743,21 @@ err_free:
 	return err;
 }
 
-static void grx500_dma_chan_stop(struct grx500_eth *eth,
-				 struct grx500_eth_dma *dma, unsigned int chan)
+static int grx500_dma_chan_stop(struct grx500_eth *eth,
+				struct grx500_eth_dma *dma, unsigned int chan)
 {
 	u32 val;
+	int err;
 
 	grx500_dma_irq_enable(dma, chan, false);
 	grx500_dma_chan_rmw(dma, chan, DMA_CCTRL, DMA_CCTRL_ON, 0);
-	if (read_poll_timeout(grx500_dma_chan_read, val, !(val & DMA_CCTRL_ON),
-			      10, 10000, false, dma, chan, DMA_CCTRL))
+	err = read_poll_timeout(grx500_dma_chan_read, val,
+				!(val & DMA_CCTRL_ON), 10, 10000, false, dma,
+				chan, DMA_CCTRL);
+	if (err)
 		netdev_warn(eth->ndev, "DMA channel did not stop\n");
+
+	return err;
 }
 
 static int grx500_eth_stop(struct net_device *ndev)
@@ -757,6 +786,149 @@ static const struct net_device_ops grx500_eth_netdev_ops = {
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_validate_addr = eth_validate_addr,
 };
+
+static void grx500_eth_link_free(struct grx500_eth_link *link)
+{
+	struct device *dev = link->from->dev;
+	unsigned int i;
+
+	for (i = 0; i < GRX500_ETH_LINK_PAGES; i++)
+		if (link->buf[i])
+			dma_free_noncoherent(dev, PAGE_SIZE, link->buf[i],
+					     link->buf_dma[i],
+					     DMA_BIDIRECTIONAL);
+	if (link->desc)
+		dma_free_coherent(dev, GRX500_ETH_LINK_RING_SIZE *
+				  sizeof(*link->desc), link->desc,
+				  link->desc_dma);
+	kfree(link);
+}
+
+static int grx500_eth_link_alloc(struct grx500_eth_link *link)
+{
+	struct device *dev = link->from->dev;
+	unsigned int i;
+
+	link->desc = dma_alloc_coherent(dev, GRX500_ETH_LINK_RING_SIZE *
+					sizeof(*link->desc), &link->desc_dma,
+					GFP_KERNEL);
+	if (!link->desc)
+		return -ENOMEM;
+
+	for (i = 0; i < GRX500_ETH_LINK_PAGES; i++) {
+		link->buf[i] = dma_alloc_noncoherent(dev, PAGE_SIZE,
+						     &link->buf_dma[i],
+						     DMA_BIDIRECTIONAL,
+						     GFP_KERNEL);
+		if (!link->buf[i])
+			return -ENOMEM;
+		/* Write back the zeros of the allocation before the device
+		 * owns the buffer, or they overwrite received data later.
+		 */
+		dma_sync_single_for_device(dev, link->buf_dma[i], PAGE_SIZE,
+					   DMA_BIDIRECTIONAL);
+	}
+
+	for (i = 0; i < GRX500_ETH_LINK_RING_SIZE; i++) {
+		struct grx500_eth_desc *desc = &link->desc[i];
+		dma_addr_t addr;
+
+		addr = link->buf_dma[i / GRX500_ETH_LINK_BUF_PER_PAGE] +
+		       i % GRX500_ETH_LINK_BUF_PER_PAGE *
+		       GRX500_ETH_LINK_BUF_SIZE;
+		desc->addr = cpu_to_be32(addr);
+		desc->ctl = cpu_to_be32(DESC_OWN |
+					FIELD_PREP(DESC_LEN,
+						   GRX500_ETH_LINK_BUF_SIZE));
+	}
+
+	return 0;
+}
+
+/**
+ * grx500_eth_link_create - connect a channel of the two switches
+ * @from: conduit of the switch that sends the frames
+ * @to: conduit of the switch that receives the frames
+ * @chan: channel number, the same on both sides, must not be in use
+ *
+ * Let the DMA controllers pass all frames which the PMAC of one switch puts on
+ * a channel to the PMAC of the other switch. The CPU does not see the frames.
+ * Both devices must stay bound to their driver while the link exists.
+ *
+ * Context: Process context.
+ * Return: the link or an ERR_PTR().
+ */
+struct grx500_eth_link *grx500_eth_link_create(struct net_device *from,
+					       struct net_device *to,
+					       unsigned int chan)
+{
+	struct grx500_eth_link *link;
+	int err;
+
+	if (from->netdev_ops != &grx500_eth_netdev_ops ||
+	    to->netdev_ops != &grx500_eth_netdev_ops || from == to ||
+	    chan == GRX500_ETH_CHAN || chan > FIELD_MAX(DMA_CCTRL_CLASS))
+		return ERR_PTR(-EINVAL);
+
+	link = kzalloc(sizeof(*link), GFP_KERNEL);
+	if (!link)
+		return ERR_PTR(-ENOMEM);
+
+	link->from = netdev_priv(from);
+	link->to = netdev_priv(to);
+	link->chan = chan;
+
+	err = grx500_eth_link_alloc(link);
+	if (err)
+		goto err_free;
+
+	err = grx500_dma_chan_init(&link->to->dma_tx, chan, link->desc_dma,
+				   GRX500_ETH_LINK_RING_SIZE,
+				   DMA_CCTRL_DIR_TX | DMA_CCTRL_P2PCPY);
+	if (err)
+		goto err_free;
+	grx500_dma_chan_write(&link->to->dma_tx, chan, DMA_CGBL,
+			      GRX500_ETH_LINK_BUF_SIZE);
+	err = grx500_dma_chan_init(&link->from->dma_rx, chan, link->desc_dma,
+				   GRX500_ETH_LINK_RING_SIZE, 0);
+	if (err)
+		goto err_free;
+
+	/* The receiver of the frames first */
+	grx500_dma_chan_rmw(&link->to->dma_tx, chan, DMA_CCTRL, 0,
+			    DMA_CCTRL_ON);
+	grx500_dma_chan_rmw(&link->from->dma_rx, chan, DMA_CCTRL, 0,
+			    DMA_CCTRL_ON);
+
+	return link;
+
+err_free:
+	grx500_eth_link_free(link);
+	return ERR_PTR(err);
+}
+EXPORT_SYMBOL_GPL(grx500_eth_link_create);
+
+/**
+ * grx500_eth_link_destroy - stop and free a link
+ * @link: the link
+ *
+ * The caller has to stop the switch from using the channel before.
+ *
+ * Context: Process context.
+ */
+void grx500_eth_link_destroy(struct grx500_eth_link *link)
+{
+	int err;
+
+	err = grx500_dma_chan_stop(link->from, &link->from->dma_rx, link->chan);
+	err = grx500_dma_chan_stop(link->to, &link->to->dma_tx, link->chan) ?:
+	      err;
+	/* Rather lose the memory than let the hardware write to it later */
+	if (err)
+		return;
+	grx500_eth_link_free(link);
+}
+EXPORT_SYMBOL_GPL(grx500_eth_link_destroy);
 
 static int grx500_eth_dma_probe(struct platform_device *pdev,
 				struct grx500_eth_dma *dma, const char *name)
