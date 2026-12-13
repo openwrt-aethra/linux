@@ -495,6 +495,8 @@ static int eqbr_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
 		case PIN_CONFIG_DRIVE_OPEN_DRAIN:
 			mem += REG_OD;
 			mask = BIT(offset);
+			/* the generic property has no argument */
+			val = 1;
 			break;
 		case PIN_CONFIG_DRIVE_STRENGTH:
 			mem += REG_DRCC(offset / DRV_CUR_PINS);
