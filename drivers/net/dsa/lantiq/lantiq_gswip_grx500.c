@@ -14,8 +14,10 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_net.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -65,6 +67,8 @@
 #define GRX500_NUM_FLOW_MSB		4
 
 /* Top level registers: MDIO master, xMII and GPHY configuration */
+#define GRX500_TOP_MDC_CFG1		0x08
+#define  GRX500_TOP_MDC_CFG1_MCEN	BIT(8)
 #define GRX500_TOP_MII_CFG1		0x09
 #define GRX500_TOP_MII_PCDU1		0x0a
 #define GRX500_TOP_GPHY_REGS(n)		(0x88 + 4 * ((n) - 2))
@@ -74,6 +78,14 @@
 #define   GRX500_TOP_GPHY_BFDEV_DEFAULT	0x51ec
 #define  GRX500_TOP_GPHY_LBADR		2
 #define  GRX500_TOP_GPHY_MBADR		3
+
+/* Chip top level register: the PHY the data and MDIO lines of the WAN port are
+ * connected to. GPHY is the reset value.
+ */
+#define GRX500_CHIPTOP_IFMUX_CFG	0x120
+#define  GRX500_CHIPTOP_IFMUX_WAN	GENMASK(20, 18)
+#define   GRX500_CHIPTOP_IFMUX_WAN_GPHY	1
+#define   GRX500_CHIPTOP_IFMUX_WAN_RGMII	4
 
 #define GRX500_GPHY_MIN			2
 #define GRX500_GPHY_MAX			6
@@ -87,7 +99,7 @@ static const struct gswip_mdio_regs gswip_mdio_regs_grx500 = {
 	.read = 0x05,
 	.write = 0x06,
 	.mdc_cfg0 = 0x07,
-	.mdc_cfg1 = 0x08,
+	.mdc_cfg1 = GRX500_TOP_MDC_CFG1,
 	.phy_base = 0x44,
 	.phy_stride = 4,
 	.mdc_freq = 0xff,	/* as used by the vendor driver */
@@ -183,11 +195,49 @@ static int grx500_setup(struct dsa_switch *ds)
 				GSWIP_PCE_PCTRL_3p(cpu_dp->index),
 				GSWIP_PCE_PCTRL_3_LNDIS);
 
+	/* Drive the MDC pad, the internal PHYs work without it */
+	regmap_set_bits(priv->mdio, GRX500_TOP_MDC_CFG1,
+			GRX500_TOP_MDC_CFG1_MCEN);
+
 	err = grx500_pmac_setup(priv);
 	if (err)
 		dev_err(priv->dev, "PMAC setup failed: %d\n", err);
 
 	return err;
+}
+
+/* The WAN port is wired to either the internal GPHY6 or the RGMII pads */
+static int grx500_r_setup(struct dsa_switch *ds)
+{
+	struct dsa_port *dp = dsa_to_port(ds, GRX500_WAN_PORT);
+	struct gswip_priv *priv = ds->priv;
+	phy_interface_t interface;
+	struct regmap *chiptop;
+	unsigned int mux;
+	int err;
+
+	if (dsa_port_is_unused(dp))
+		return grx500_setup(ds);
+
+	err = of_get_phy_mode(dp->dn, &interface);
+	if (err)
+		return err;
+
+	chiptop = syscon_regmap_lookup_by_phandle(priv->dev->of_node,
+						  "intel,chiptop");
+	if (IS_ERR(chiptop))
+		return dev_err_probe(priv->dev, PTR_ERR(chiptop),
+				     "failed to get chiptop syscon\n");
+
+	mux = phy_interface_mode_is_rgmii(interface) ?
+		GRX500_CHIPTOP_IFMUX_WAN_RGMII : GRX500_CHIPTOP_IFMUX_WAN_GPHY;
+	err = regmap_update_bits(chiptop, GRX500_CHIPTOP_IFMUX_CFG,
+				 GRX500_CHIPTOP_IFMUX_WAN,
+				 FIELD_PREP(GRX500_CHIPTOP_IFMUX_WAN, mux));
+	if (err)
+		return err;
+
+	return grx500_setup(ds);
 }
 
 static void grx500_r_phylink_get_caps(struct dsa_switch *ds, int port,
@@ -196,6 +246,9 @@ static void grx500_r_phylink_get_caps(struct dsa_switch *ds, int port,
 	if (port == GRX500_CPU_PORT || port == GRX500_WAN_PORT)
 		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
 			  config->supported_interfaces);
+
+	if (port == GRX500_WAN_PORT)
+		phy_interface_set_rgmii(config->supported_interfaces);
 
 	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
 		MAC_10 | MAC_100 | MAC_1000;
@@ -406,9 +459,15 @@ static const struct gswip_hw_info gswip_grx500_r = {
 		[GRX500_WAN_PORT] = 0,
 	},
 	.cpu_port_pmac = true,
-	.mii_cfg = { [0 ... 15] = -1 },
-	.mii_pcdu = { [0 ... 15] = -1 },
-	.setup = grx500_setup,
+	.mii_cfg = {
+		[0 ... 14] = -1,
+		[GRX500_WAN_PORT] = GRX500_TOP_MII_CFG1,
+	},
+	.mii_pcdu = {
+		[0 ... 14] = -1,
+		[GRX500_WAN_PORT] = GRX500_TOP_MII_PCDU1,
+	},
+	.setup = grx500_r_setup,
 	.phylink_get_caps = grx500_r_phylink_get_caps,
 	.pce_microcode = &gswip3_pce_microcode,
 	.pce_microcode_size = ARRAY_SIZE(gswip3_pce_microcode),
