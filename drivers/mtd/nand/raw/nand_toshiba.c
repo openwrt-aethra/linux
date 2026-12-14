@@ -290,7 +290,9 @@ static int toshiba_nand_init(struct nand_chip *chip)
 	if ((!strncmp("TH58NVG2S3HBAI4", chip->parameters.model,
 		     sizeof("TH58NVG2S3HBAI4") - 1)) ||
 	    (!strncmp("TH58NVG3S0HBAI4", chip->parameters.model,
-		     sizeof("TH58NVG3S0HBAI4") - 1)))
+		     sizeof("TH58NVG3S0HBAI4") - 1)) ||
+	    (!strncmp("TC58BVG0S3HTA00", chip->parameters.model,
+		     sizeof("TC58BVG0S3HTA00") - 1)))
 		th58nvg2s3hbai4_init(chip);
 
 	return 0;
