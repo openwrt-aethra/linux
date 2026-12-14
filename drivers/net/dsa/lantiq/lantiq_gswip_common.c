@@ -488,6 +488,17 @@ static int gswip_port_setup(struct dsa_switch *ds, int port)
 	return 0;
 }
 
+static int gswip_port_setup_tc(struct dsa_switch *ds, int port,
+			       enum tc_setup_type type, void *type_data)
+{
+	struct gswip_priv *priv = ds->priv;
+
+	if (!priv->hw_info->port_setup_tc)
+		return -EOPNOTSUPP;
+
+	return priv->hw_info->port_setup_tc(ds, port, type, type_data);
+}
+
 static int gswip_port_enable(struct dsa_switch *ds, int port,
 			     struct phy_device *phydev)
 {
@@ -1844,6 +1855,7 @@ static const struct dsa_switch_ops gswip_switch_ops = {
 	.setup			= gswip_setup,
 	.teardown		= gswip_teardown,
 	.port_setup		= gswip_port_setup,
+	.port_setup_tc		= gswip_port_setup_tc,
 	.port_enable		= gswip_port_enable,
 	.port_disable		= gswip_port_disable,
 	.port_pre_bridge_flags	= gswip_port_pre_bridge_flags,

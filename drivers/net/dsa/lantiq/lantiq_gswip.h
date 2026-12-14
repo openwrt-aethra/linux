@@ -293,6 +293,8 @@ struct gswip_hw_info {
 	struct phylink_pcs *(*mac_select_pcs)(struct phylink_config *config,
 					      phy_interface_t interface);
 	int (*port_setup)(struct dsa_switch *ds, int port);
+	int (*port_setup_tc)(struct dsa_switch *ds, int port,
+			     enum tc_setup_type type, void *type_data);
 };
 
 struct gswip_gphy_fw {
