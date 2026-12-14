@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+
 /* Copyright (c) 2020 Intel Corporation. */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/dmaengine.h>
@@ -33,11 +34,11 @@
 #define EBU_ADDR_SEL_REGEN	0x1
 
 #define EBU_BUSCON(n)		(0x060 + (n) * 4)
-#define EBU_BUSCON_CMULT_V4	0x1
-#define EBU_BUSCON_RECOVC(n)	((n) << 2)
-#define EBU_BUSCON_HOLDC(n)	((n) << 4)
-#define EBU_BUSCON_WAITRDC(n)	((n) << 6)
-#define EBU_BUSCON_WAITWRC(n)	((n) << 8)
+#define EBU_BUSCON_CMULT_V4	0x1	/* The wait states take 4 cycles each */
+#define EBU_BUSCON_RECOVC	GENMASK(3, 2)
+#define EBU_BUSCON_HOLDC	GENMASK(5, 4)
+#define EBU_BUSCON_WAITRDC	GENMASK(7, 6)
+#define EBU_BUSCON_WAITWRC	GENMASK(10, 8)
 #define EBU_BUSCON_BCGEN_CS	0x0
 #define EBU_BUSCON_SETUP_EN	BIT(22)
 #define EBU_BUSCON_ALEC		0xC000
@@ -198,37 +199,51 @@ static int ebu_nand_set_timings(struct nand_chip *chip, int csline,
 				const struct nand_interface_config *conf)
 {
 	struct ebu_nand_controller *ctrl = nand_to_ebu(chip);
-	unsigned int rate = clk_get_rate(ctrl->clk) / HZ_PER_MHZ;
-	unsigned int period = DIV_ROUND_UP(USEC_PER_SEC, rate);
 	const struct nand_sdr_timings *timings;
-	u32 trecov, thold, twrwait, trdwait;
-	u32 reg = 0;
+	u32 recov, hold, wait_rd, wait_wr;
+	u32 wait_ps;
+	bool fits;
 
 	timings = nand_get_sdr_timings(conf);
 	if (IS_ERR(timings))
 		return PTR_ERR(timings);
 
+	/* Length of one wait state */
+	wait_ps = 4 * USEC_PER_SEC / (clk_get_rate(ctrl->clk) / HZ_PER_MHZ);
+
+	recov = DIV_ROUND_UP(max(timings->tREH_min, timings->tWH_min), wait_ps);
+	hold = DIV_ROUND_UP(timings->tDH_min, wait_ps);
+	/* One more clock cycle for the way of the signals to the chip and back */
+	wait_rd = max(timings->tRP_min, timings->tREA_max) + wait_ps / 4;
+	wait_rd = DIV_ROUND_UP(wait_rd, wait_ps);
+	wait_wr = DIV_ROUND_UP(max(timings->tWP_min, timings->tDS_min), wait_ps);
+
+	fits = recov <= FIELD_MAX(EBU_BUSCON_RECOVC) &&
+	       hold <= FIELD_MAX(EBU_BUSCON_HOLDC) &&
+	       wait_rd <= FIELD_MAX(EBU_BUSCON_WAITRDC) &&
+	       wait_wr <= FIELD_MAX(EBU_BUSCON_WAITWRC);
+
+	/* The core cannot do without mode 0, the others can be refused */
+	if (!fits && conf->timings.mode)
+		return -ERANGE;
+
 	if (csline == NAND_DATA_IFACE_CHECK_ONLY)
 		return 0;
 
-	trecov = DIV_ROUND_UP(max(timings->tREA_max, timings->tREH_min),
-			      period);
-	reg |= EBU_BUSCON_RECOVC(trecov);
+	if (!fits) {
+		dev_warn_once(ctrl->dev, "timing mode 0 does not fit, the bus runs faster\n");
+		recov = min(recov, FIELD_MAX(EBU_BUSCON_RECOVC));
+		hold = min(hold, FIELD_MAX(EBU_BUSCON_HOLDC));
+		wait_rd = min(wait_rd, FIELD_MAX(EBU_BUSCON_WAITRDC));
+		wait_wr = min(wait_wr, FIELD_MAX(EBU_BUSCON_WAITWRC));
+	}
 
-	thold = DIV_ROUND_UP(max(timings->tDH_min, timings->tDS_min), period);
-	reg |= EBU_BUSCON_HOLDC(thold);
-
-	trdwait = DIV_ROUND_UP(max(timings->tRC_min, timings->tREH_min),
-			       period);
-	reg |= EBU_BUSCON_WAITRDC(trdwait);
-
-	twrwait = DIV_ROUND_UP(max(timings->tWC_min, timings->tWH_min), period);
-	reg |= EBU_BUSCON_WAITWRC(twrwait);
-
-	reg |= EBU_BUSCON_CMULT_V4 | EBU_BUSCON_BCGEN_CS | EBU_BUSCON_ALEC |
-		EBU_BUSCON_SETUP_EN;
-
-	writel(reg, ctrl->ebu + EBU_BUSCON(ctrl->cs_num));
+	writel(FIELD_PREP(EBU_BUSCON_RECOVC, recov) |
+	       FIELD_PREP(EBU_BUSCON_HOLDC, hold) |
+	       FIELD_PREP(EBU_BUSCON_WAITRDC, wait_rd) |
+	       FIELD_PREP(EBU_BUSCON_WAITWRC, wait_wr) |
+	       EBU_BUSCON_CMULT_V4 | EBU_BUSCON_BCGEN_CS | EBU_BUSCON_ALEC |
+	       EBU_BUSCON_SETUP_EN, ctrl->ebu + EBU_BUSCON(ctrl->cs_num));
 
 	return 0;
 }
