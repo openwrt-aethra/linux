@@ -650,7 +650,7 @@ static int safexcel_handle_req_result(struct safexcel_crypto_priv *priv, int rin
 				     DMA_TO_DEVICE);
 		if (sreq->nr_dst > 0)
 			dma_unmap_sg(priv->dev, dst, sreq->nr_dst,
-				     DMA_FROM_DEVICE);
+				     DMA_BIDIRECTIONAL);
 	}
 
 	/*
@@ -763,8 +763,13 @@ static int safexcel_send_req(struct crypto_async_request *base, int ring,
 			goto unmap;
 		}
 
+		/*
+		 * The output can share its first and last cache line with other
+		 * data. Write these lines back instead of dropping them.
+		 */
 		if (sreq->nr_dst > 0 &&
-		    !dma_map_sg(priv->dev, dst, sreq->nr_dst, DMA_FROM_DEVICE)) {
+		    !dma_map_sg(priv->dev, dst, sreq->nr_dst,
+				DMA_BIDIRECTIONAL)) {
 			ret = -EIO;
 			goto unmap;
 		}
@@ -909,7 +914,7 @@ unmap:
 				     DMA_TO_DEVICE);
 		if (sreq->nr_dst > 0)
 			dma_unmap_sg(priv->dev, dst, sreq->nr_dst,
-				     DMA_FROM_DEVICE);
+				     DMA_BIDIRECTIONAL);
 	}
 
 	return ret;
