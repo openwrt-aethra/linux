@@ -16,7 +16,6 @@
 #include <linux/of_irq.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
-#include <linux/workqueue.h>
 
 #include <crypto/internal/aead.h>
 #include <crypto/internal/hash.h>
@@ -857,7 +856,7 @@ static void safexcel_try_push_requests(struct safexcel_crypto_priv *priv,
 	       EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_THRESH);
 }
 
-void safexcel_dequeue(struct safexcel_crypto_priv *priv, int ring)
+static void __safexcel_dequeue(struct safexcel_crypto_priv *priv, int ring)
 {
 	struct crypto_async_request *req, *backlog;
 	struct safexcel_context *ctx;
@@ -933,6 +932,13 @@ finalize:
 	/* let the CDR know we have pending descriptors */
 	writel((cdesc * priv->config.cd_offset),
 	       EIP197_HIA_CDR(priv, ring) + EIP197_HIA_xDR_PREP_COUNT);
+}
+
+void safexcel_dequeue(struct safexcel_crypto_priv *priv, int ring)
+{
+	spin_lock_bh(&priv->ring[ring].dequeue_lock);
+	__safexcel_dequeue(priv, ring);
+	spin_unlock_bh(&priv->ring[ring].dequeue_lock);
 }
 
 inline int safexcel_rdesc_check_errors(struct safexcel_crypto_priv *priv,
@@ -1125,14 +1131,6 @@ requests_left:
 	spin_unlock_bh(&priv->ring[ring].lock);
 }
 
-static void safexcel_dequeue_work(struct work_struct *work)
-{
-	struct safexcel_work_data *data =
-			container_of(work, struct safexcel_work_data, work);
-
-	safexcel_dequeue(data->priv, data->ring);
-}
-
 struct safexcel_ring_irq_data {
 	struct safexcel_crypto_priv *priv;
 	int ring;
@@ -1183,8 +1181,8 @@ static irqreturn_t safexcel_irq_ring_thread(int irq, void *data)
 
 	safexcel_handle_result_descriptor(priv, ring);
 
-	queue_work(priv->ring[ring].workqueue,
-		   &priv->ring[ring].work_data.work);
+	/* The results made room for requests which did not fit before */
+	safexcel_dequeue(priv, ring);
 
 	return IRQ_HANDLED;
 }
@@ -1686,7 +1684,6 @@ static int safexcel_probe_generic(void *pdev,
 		return -ENOMEM;
 
 	for (i = 0; i < priv->config.rings; i++) {
-		char wq_name[9] = {0};
 		int irq;
 		struct safexcel_ring_irq_data *ring_irq;
 
@@ -1730,18 +1727,6 @@ static int safexcel_probe_generic(void *pdev,
 		}
 
 		priv->ring[i].irq = irq;
-		priv->ring[i].work_data.priv = priv;
-		priv->ring[i].work_data.ring = i;
-		INIT_WORK(&priv->ring[i].work_data.work,
-			  safexcel_dequeue_work);
-
-		snprintf(wq_name, 9, "wq_ring%d", i);
-		priv->ring[i].workqueue =
-			create_singlethread_workqueue(wq_name);
-		if (!priv->ring[i].workqueue) {
-			ret = -ENOMEM;
-			goto err_cleanup_rings;
-		}
 
 		priv->ring[i].requests = 0;
 		priv->ring[i].busy = false;
@@ -1751,6 +1736,7 @@ static int safexcel_probe_generic(void *pdev,
 
 		spin_lock_init(&priv->ring[i].lock);
 		spin_lock_init(&priv->ring[i].queue_lock);
+		spin_lock_init(&priv->ring[i].dequeue_lock);
 	}
 
 	atomic_set(&priv->ring_used, 0);
@@ -1773,8 +1759,6 @@ err_cleanup_rings:
 	for (i = 0; i < priv->config.rings; i++) {
 		if (priv->ring[i].irq)
 			irq_set_affinity_hint(priv->ring[i].irq, NULL);
-		if (priv->ring[i].workqueue)
-			destroy_workqueue(priv->ring[i].workqueue);
 	}
 
 	return ret;
@@ -1884,10 +1868,8 @@ static void safexcel_remove(struct platform_device *pdev)
 	clk_disable_unprepare(priv->reg_clk);
 	clk_disable_unprepare(priv->clk);
 
-	for (i = 0; i < priv->config.rings; i++) {
+	for (i = 0; i < priv->config.rings; i++)
 		irq_set_affinity_hint(priv->ring[i].irq, NULL);
-		destroy_workqueue(priv->ring[i].workqueue);
-	}
 }
 
 static const struct safexcel_priv_data eip97ies_mrvl_data = {
@@ -2052,13 +2034,8 @@ static int safexcel_pci_probe(struct pci_dev *pdev,
 static void safexcel_pci_remove(struct pci_dev *pdev)
 {
 	struct safexcel_crypto_priv *priv = pci_get_drvdata(pdev);
-	int i;
 
 	safexcel_unregister_algorithms(priv);
-
-	for (i = 0; i < priv->config.rings; i++)
-		destroy_workqueue(priv->ring[i].workqueue);
-
 	safexcel_hw_reset_rings(priv);
 }
 

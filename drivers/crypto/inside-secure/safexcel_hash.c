@@ -556,8 +556,7 @@ static int safexcel_handle_inv_result(struct safexcel_crypto_priv *priv,
 	if (enq_ret != -EINPROGRESS)
 		*ret = enq_ret;
 
-	queue_work(priv->ring[ring].workqueue,
-		   &priv->ring[ring].work_data.work);
+	safexcel_dequeue(priv, ring);
 
 	*should_complete = false;
 
@@ -645,8 +644,7 @@ static int safexcel_ahash_exit_inv(struct crypto_tfm *tfm)
 	crypto_enqueue_request(&priv->ring[ring].queue, &req->base);
 	spin_unlock_bh(&priv->ring[ring].queue_lock);
 
-	queue_work(priv->ring[ring].workqueue,
-		   &priv->ring[ring].work_data.work);
+	safexcel_dequeue(priv, ring);
 
 	err = crypto_wait_req(-EINPROGRESS, &result);
 
@@ -733,8 +731,7 @@ static int safexcel_ahash_enqueue(struct ahash_request *areq)
 	ret = crypto_enqueue_request(&priv->ring[ring].queue, &areq->base);
 	spin_unlock_bh(&priv->ring[ring].queue_lock);
 
-	queue_work(priv->ring[ring].workqueue,
-		   &priv->ring[ring].work_data.work);
+	safexcel_dequeue(priv, ring);
 
 	return ret;
 }

@@ -718,17 +718,8 @@ struct safexcel_config {
 	u32 res_offset;
 };
 
-struct safexcel_work_data {
-	struct work_struct work;
-	struct safexcel_crypto_priv *priv;
-	int ring;
-};
-
 struct safexcel_ring {
 	spinlock_t lock;
-
-	struct workqueue_struct *workqueue;
-	struct safexcel_work_data work_data;
 
 	/* command/result rings */
 	struct safexcel_desc_ring cdr;
@@ -740,6 +731,9 @@ struct safexcel_ring {
 	/* queue */
 	struct crypto_queue queue;
 	spinlock_t queue_lock;
+
+	/* Only one context at a time moves requests from the queue to the ring */
+	spinlock_t dequeue_lock;
 
 	/* Number of requests in the engine. */
 	int requests;
