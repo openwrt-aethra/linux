@@ -705,7 +705,7 @@ __sso_led_dt_parse(struct sso_led_priv *priv, struct fwnode_handle *fw_ssoled)
 		led->priv = priv;
 		desc = &led->desc;
 
-		led->gpiod = devm_fwnode_gpiod_get(dev, fwnode_child, NULL,
+		led->gpiod = devm_fwnode_gpiod_get(dev, fwnode_child, "led",
 						   GPIOD_ASIS, NULL);
 		if (IS_ERR(led->gpiod)) {
 			ret = dev_err_probe(dev, PTR_ERR(led->gpiod), "led: get gpio fail!\n");
@@ -796,7 +796,7 @@ static int sso_led_dt_parse(struct sso_led_priv *priv)
 	if (!count)
 		return 0;
 
-	fw_ssoled = fwnode_get_named_child_node(fwnode, "ssoled");
+	fw_ssoled = fwnode_get_named_child_node(fwnode, "led-controller");
 	if (fw_ssoled) {
 		ret = __sso_led_dt_parse(priv, fw_ssoled);
 		fwnode_handle_put(fw_ssoled);
