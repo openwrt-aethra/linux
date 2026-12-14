@@ -505,6 +505,18 @@ config KHADAS_MCU_FAN_THERMAL
 	  If you say yes here you get support for the FAN controlled
 	  by the Microcontroller found on the Khadas VIM boards.
 
+config GRX500_THERMAL
+	tristate "Intel GRX500 thermal driver"
+	depends on MIPS_GENERIC || COMPILE_TEST
+	depends on OF
+	select MFD_SYSCON
+	select REGMAP
+	help
+	  Support for the temperature sensors of the Intel GRX500 SoCs, which are
+	  in routers with DSL. This makes it possible to read them and to shut
+	  down the system when it gets too hot. To compile this driver as a
+	  module, choose M: the module will be called grx500_thermal.
+
 config LOONGSON2_THERMAL
 	tristate "Loongson-2 SoC series thermal driver"
 	depends on LOONGARCH || COMPILE_TEST
