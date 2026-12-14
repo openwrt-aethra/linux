@@ -15,6 +15,7 @@ properties:
       - const: inside-secure,safexcel-eip197b
       - const: inside-secure,safexcel-eip197d
       - const: inside-secure,safexcel-eip97ies
+      - const: intel,grx500-eip97
       - const: inside-secure,safexcel-eip197
         description: Equivalent of inside-secure,safexcel-eip197b
         deprecated: true
@@ -26,9 +27,11 @@ properties:
     maxItems: 1
 
   interrupts:
+    minItems: 5
     maxItems: 6
 
   interrupt-names:
+    minItems: 5
     items:
       - const: ring0
       - const: ring1
@@ -57,8 +60,26 @@ required:
 allOf:
   - if:
       properties:
+        compatible:
+          const: intel,grx500-eip97
+    then:
+      properties:
+        interrupts:
+          maxItems: 5
+        interrupt-names:
+          maxItems: 5
+    else:
+      properties:
+        interrupts:
+          minItems: 6
+        interrupt-names:
+          minItems: 6
+  - if:
+      properties:
         clocks:
           minItems: 2
+      required:
+        - clocks
     then:
       properties:
         clock-names:
