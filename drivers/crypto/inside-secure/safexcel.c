@@ -479,8 +479,30 @@ release_fw:
 	return ret;
 }
 
+static u32 safexcel_desc_mode(struct safexcel_crypto_priv *priv)
+{
+	return priv->flags & EIP97_32BIT_DESC ? 0 : EIP197_xDR_DESC_MODE_64BIT;
+}
+
+static u32 safexcel_rd_fetch_size(struct safexcel_crypto_priv *priv)
+{
+	return priv->flags & EIP97_32BIT_DESC ? EIP197_RD32_FETCH_SIZE :
+						EIP197_RD64_FETCH_SIZE;
+}
+
+/* The descriptors and the context are little-endian, the data is bytes */
+static u32 safexcel_xdr_swap(struct safexcel_crypto_priv *priv)
+{
+	if (!IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) ||
+	    priv->flags & SAFEXCEL_HW_EIP197)
+		return 0;
+
+	return EIP197_HIA_xDR_CFG_SWAP_DESC | EIP197_HIA_xDR_CFG_SWAP_DATA;
+}
+
 static int safexcel_hw_setup_cdesc_rings(struct safexcel_crypto_priv *priv)
 {
+	u32 desc_mode = safexcel_desc_mode(priv);
 	u32 cd_size_rnd, val;
 	int i, cd_fetch_cnt;
 
@@ -497,6 +519,9 @@ static int safexcel_hw_setup_cdesc_rings(struct safexcel_crypto_priv *priv)
 		/* for the EIP97, just fetch all that fits minus 1 */
 		cd_fetch_cnt = ((1 << priv->hwconfig.hwcfsize) /
 				cd_size_rnd) - 1;
+		/* the FIFO of the GRX500 has only room for one */
+		if (priv->flags & EIP97_32BIT_DESC)
+			cd_fetch_cnt = max(cd_fetch_cnt, 1);
 	}
 	/*
 	 * Since we're using command desc's way larger than formally specified,
@@ -514,7 +539,7 @@ static int safexcel_hw_setup_cdesc_rings(struct safexcel_crypto_priv *priv)
 		writel(upper_32_bits(priv->ring[i].cdr.base_dma),
 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_RING_BASE_ADDR_HI);
 
-		writel(EIP197_xDR_DESC_MODE_64BIT | EIP197_CDR_DESC_MODE_ADCP |
+		writel(desc_mode | EIP197_CDR_DESC_MODE_ADCP |
 		       (priv->config.cd_offset << 14) | priv->config.cd_size,
 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_DESC_SIZE);
 		writel(((cd_fetch_cnt *
@@ -525,6 +550,9 @@ static int safexcel_hw_setup_cdesc_rings(struct safexcel_crypto_priv *priv)
 		/* Configure DMA tx control */
 		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
 		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
+		val |= safexcel_xdr_swap(priv);
+		if (safexcel_xdr_swap(priv))
+			val |= EIP197_HIA_CDR_CFG_SWAP_TOKEN;
 		writel(val, EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
 
 		/* clear any pending interrupt */
@@ -537,11 +565,12 @@ static int safexcel_hw_setup_cdesc_rings(struct safexcel_crypto_priv *priv)
 
 static int safexcel_hw_setup_rdesc_rings(struct safexcel_crypto_priv *priv)
 {
+	u32 desc_mode = safexcel_desc_mode(priv);
 	u32 rd_size_rnd, val;
 	int i, rd_fetch_cnt;
 
 	/* determine number of RD's we can fetch into the FIFO as one block */
-	rd_size_rnd = (EIP197_RD64_FETCH_SIZE +
+	rd_size_rnd = (safexcel_rd_fetch_size(priv) +
 		       (BIT(priv->hwconfig.hwdataw) - 1)) >>
 		      priv->hwconfig.hwdataw;
 	if (priv->flags & SAFEXCEL_HW_EIP197) {
@@ -562,7 +591,7 @@ static int safexcel_hw_setup_rdesc_rings(struct safexcel_crypto_priv *priv)
 		writel(upper_32_bits(priv->ring[i].rdr.base_dma),
 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_RING_BASE_ADDR_HI);
 
-		writel(EIP197_xDR_DESC_MODE_64BIT | (priv->config.rd_offset << 14) |
+		writel(desc_mode | (priv->config.rd_offset << 14) |
 		       priv->config.rd_size,
 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_DESC_SIZE);
 
@@ -574,6 +603,7 @@ static int safexcel_hw_setup_rdesc_rings(struct safexcel_crypto_priv *priv)
 		/* Configure DMA tx control */
 		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
 		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
+		val |= safexcel_xdr_swap(priv);
 		val |= EIP197_HIA_xDR_WR_RES_BUF | EIP197_HIA_xDR_WR_CTRL_BUF;
 		writel(val,
 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
@@ -594,7 +624,7 @@ static int safexcel_hw_setup_rdesc_rings(struct safexcel_crypto_priv *priv)
 static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 {
 	u32 val;
-	int i, ret, pe, opbuflo, opbufhi;
+	int i, ret, pe, ipbufhi = 9, opbuflo, opbufhi;
 
 	dev_dbg(priv->dev, "HW init: using %d pipe(s) and %d ring(s)\n",
 		priv->config.pes, priv->config.rings);
@@ -610,9 +640,11 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 	}
 
 	/* Configure wr/rd cache values */
-	writel(EIP197_MST_CTRL_RD_CACHE(RD_CACHE_4BITS) |
-	       EIP197_MST_CTRL_WD_CACHE(WR_CACHE_4BITS),
-	       EIP197_HIA_GEN_CFG(priv) + EIP197_MST_CTRL);
+	val = EIP197_MST_CTRL_RD_CACHE(RD_CACHE_4BITS) |
+	      EIP197_MST_CTRL_WD_CACHE(WR_CACHE_4BITS);
+	if (safexcel_xdr_swap(priv))
+		val |= EIP97_MST_CTRL_SWAP_CONTEXT;
+	writel(val, EIP197_HIA_GEN_CFG(priv) + EIP197_MST_CTRL);
 
 	/* Interrupts reset */
 
@@ -621,6 +653,14 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 
 	/* Clear any pending interrupt */
 	writel(GENMASK(31, 0), EIP197_HIA_AIC_G(priv) + EIP197_HIA_AIC_G_ACK);
+
+	/*
+	 * Fetch half of the input data buffer at a time, so that the next part
+	 * can follow while the engine works. The buffer must not start with
+	 * less than one fetch: slow algorithms then report a wrong length.
+	 */
+	if (priv->hwconfig.hwindbuf)
+		ipbufhi = min(ipbufhi, priv->hwconfig.hwindbuf - 1);
 
 	/* Processing Engine configuration */
 	for (pe = 0; pe < priv->config.pes; pe++) {
@@ -638,7 +678,7 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 		/* DMA transfer size to use */
 		val = EIP197_HIA_DFE_CFG_DIS_DEBUG;
 		val |= EIP197_HIA_DxE_CFG_MIN_DATA_SIZE(6) |
-		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(9);
+		       EIP197_HIA_DxE_CFG_MAX_DATA_SIZE(ipbufhi);
 		val |= EIP197_HIA_DxE_CFG_MIN_CTRL_SIZE(6) |
 		       EIP197_HIA_DxE_CFG_MAX_CTRL_SIZE(7);
 		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(RD_CACHE_3BITS);
@@ -650,7 +690,7 @@ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
 
 		/* Configure the processing engine thresholds */
 		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
-		       EIP197_PE_IN_xBUF_THRES_MAX(9),
+		       EIP197_PE_IN_xBUF_THRES_MAX(ipbufhi),
 		       EIP197_PE(priv) + EIP197_PE_IN_DBUF_THRES(pe));
 		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
 		       EIP197_PE_IN_xBUF_THRES_MAX(7),
@@ -909,6 +949,13 @@ inline int safexcel_rdesc_check_errors(struct safexcel_crypto_priv *priv,
 	error_code = le32_get_bits(result_data->status,
 				   EIP197_RESULT_ERROR_CODE);
 
+	/*
+	 * The EIP97 of the GRX500 also sets this flag when the output does not
+	 * end on a 32-bit boundary.
+	 */
+	if (priv->flags & EIP97_32BIT_DESC)
+		ctrl &= ~EIP197_RD_BUF_OVERFLOW;
+
 	if (likely(!(ctrl & (EIP197_RD_DESC_OVERFLOW |
 			     EIP197_RD_BUF_OVERFLOW)) && !error_code))
 		return 0;
@@ -994,7 +1041,8 @@ int safexcel_invalidate_cache(struct crypto_async_request *async,
 			   EIP197_CONTROL_OPTIONS);
 	cdesc->control_data.context_lo &=
 		~cpu_to_le32(EIP197_CONTEXT_SIZE_MASK);
-	cdesc->control_data.control0 = cpu_to_le32(CONTEXT_CONTROL_INV_TR);
+	cdesc->control_data.words.control0 =
+		cpu_to_le32(CONTEXT_CONTROL_INV_TR);
 
 	/* Prepare result descriptor */
 	rdesc = safexcel_add_rdesc(priv, ring, true, true, 0, 0);
@@ -1336,12 +1384,26 @@ static void safexcel_configure(struct safexcel_crypto_priv *priv)
 	priv->config.rings = min_t(u32, priv->config.rings,
 					priv->hwconfig.hwnumraic);
 
-	priv->config.cd_size = EIP197_CD64_FETCH_SIZE;
+	if (priv->flags & EIP97_32BIT_DESC) {
+		priv->config.cd_size = EIP197_CD32_FETCH_SIZE;
+		priv->config.header_offset =
+			offsetof(struct safexcel_command_desc32, header);
+		priv->config.words_offset =
+			offsetof(struct safexcel_command_desc32, words);
+	} else {
+		priv->config.cd_size = EIP197_CD64_FETCH_SIZE;
+		priv->config.header_offset =
+			offsetof(struct safexcel_command_desc,
+				 control_data.header);
+		priv->config.words_offset =
+			offsetof(struct safexcel_command_desc,
+				 control_data.words);
+	}
 	priv->config.cd_offset = (priv->config.cd_size + mask) & ~mask;
 	priv->config.cdsh_offset = (EIP197_MAX_TOKENS + mask) & ~mask;
 
 	/* res token is behind the descr, but ofs must be rounded to buswdth */
-	priv->config.res_offset = (EIP197_RD64_FETCH_SIZE + mask) & ~mask;
+	priv->config.res_offset = (safexcel_rd_fetch_size(priv) + mask) & ~mask;
 	/* now the size of the descr is this 1st part plus the result struct */
 	priv->config.rd_size    = priv->config.res_offset +
 				  EIP197_RD64_RESULT_SIZE;
@@ -1561,6 +1623,10 @@ static int safexcel_probe_generic(void *pdev,
 		priv->hwconfig.hwrfsize = (hiaopt >> EIP97_RFSIZE_OFFSET) &
 					  EIP97_RFSIZE_MASK;
 		priv->hwconfig.hwnumpes	= 1; /* by definition */
+		/* The option is in bus words, both values are a log2 */
+		if (priv->flags & EIP97_32BIT_DESC)
+			priv->hwconfig.hwindbuf = EIP97_OPT_IN_DBUF(hwopt) +
+						  priv->hwconfig.hwdataw + 2;
 		priv->hwconfig.hwnumrings = (hiaopt >> EIP197_N_RINGS_OFFSET) &
 					    EIP197_N_RINGS_MASK;
 	}
@@ -1784,7 +1850,12 @@ static int safexcel_probe(struct platform_device *pdev)
 		}
 	}
 
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+	if (priv->data->version == EIP97_GRX500)
+		priv->flags |= EIP97_32BIT_DESC;
+
+	ret = dma_set_mask_and_coherent(dev, priv->flags & EIP97_32BIT_DESC ?
+					     DMA_BIT_MASK(32) :
+					     DMA_BIT_MASK(64));
 	if (ret)
 		goto err_reg_clk;
 
@@ -1840,6 +1911,10 @@ static const struct safexcel_priv_data eip197c_mxl_data = {
 	.fw_little_endian = true,
 };
 
+static const struct safexcel_priv_data eip97_grx500_data = {
+	.version = EIP97_GRX500,
+};
+
 static const struct of_device_id safexcel_of_match_table[] = {
 	{
 		.compatible = "inside-secure,safexcel-eip97ies",
@@ -1856,6 +1931,10 @@ static const struct of_device_id safexcel_of_match_table[] = {
 	{
 		.compatible = "inside-secure,safexcel-eip197c-mxl",
 		.data = &eip197c_mxl_data,
+	},
+	{
+		.compatible = "intel,grx500-eip97",
+		.data = &eip97_grx500_data,
 	},
 	/* For backward compatibility and intended for generic use */
 	{

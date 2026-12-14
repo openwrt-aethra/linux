@@ -77,34 +77,38 @@ struct safexcel_cipher_req {
 static int safexcel_skcipher_iv(struct safexcel_cipher_ctx *ctx, u8 *iv,
 				struct safexcel_command_desc *cdesc)
 {
+	struct safexcel_control_words *words =
+		safexcel_cdesc_words(ctx->base.priv, cdesc);
+	__le32 *header = safexcel_cdesc_header(ctx->base.priv, cdesc);
+
 	if (ctx->mode == CONTEXT_CONTROL_CRYPTO_MODE_CTR_LOAD) {
-		cdesc->control_data.header |=
+		*header |=
 			le32_encode_bits(EIP197_OPTION_4_TOKEN_IV_CMD,
 					 EIP197_CONTROL_OPTIONS);
 		/* 32 bit nonce */
-		cdesc->control_data.token[0] = (__force __le32)ctx->nonce;
+		words->token[0] = (__force __le32)ctx->nonce;
 		/* 64 bit IV part */
-		memcpy(&cdesc->control_data.token[1], iv, 8);
+		memcpy(&words->token[1], iv, 8);
 		/* 32 bit counter, start at 0 or 1 (big endian!) */
-		cdesc->control_data.token[3] =
+		words->token[3] =
 			(__force __le32)cpu_to_be32(ctx->ctrinit);
 		return 4;
 	}
 	if (ctx->alg == SAFEXCEL_CHACHA20) {
-		cdesc->control_data.header |=
+		*header |=
 			le32_encode_bits(EIP197_OPTION_4_TOKEN_IV_CMD,
 					 EIP197_CONTROL_OPTIONS);
 		/* 96 bit nonce part */
-		memcpy(&cdesc->control_data.token[0], &iv[4], 12);
+		memcpy(&words->token[0], &iv[4], 12);
 		/* 32 bit counter */
-		cdesc->control_data.token[3] = *(__le32 *)iv;
+		words->token[3] = *(__le32 *)iv;
 		return 4;
 	}
 
-	cdesc->control_data.header |=
+	*header |=
 		le32_encode_bits(ctx->ivmask,
 				 EIP197_CONTROL_OPTIONS);
-	memcpy(cdesc->control_data.token, iv, ctx->blocksz);
+	memcpy(words->token, iv, ctx->blocksz);
 	return ctx->blocksz / sizeof(u32);
 }
 
@@ -113,6 +117,8 @@ static void safexcel_skcipher_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 				    struct safexcel_token *atoken,
 				    u32 length)
 {
+	struct safexcel_control_words *words =
+		safexcel_cdesc_words(ctx->base.priv, cdesc);
 	struct safexcel_token *token;
 	int ivlen;
 
@@ -123,7 +129,7 @@ static void safexcel_skcipher_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 		token = atoken;
 	} else {
 		/* Everything fits in cdesc */
-		token = (struct safexcel_token *)(cdesc->control_data.token + 2);
+		token = (struct safexcel_token *)(words->token + 2);
 		/* Need to pad with NOP */
 		eip197_noop_token(&token[1]);
 	}
@@ -139,27 +145,30 @@ static void safexcel_skcipher_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 static void safexcel_aead_iv(struct safexcel_cipher_ctx *ctx, u8 *iv,
 			     struct safexcel_command_desc *cdesc)
 {
+	struct safexcel_control_words *words =
+		safexcel_cdesc_words(ctx->base.priv, cdesc);
+
 	if (ctx->mode == CONTEXT_CONTROL_CRYPTO_MODE_CTR_LOAD ||
 	    ctx->aead & EIP197_AEAD_TYPE_IPSEC_ESP) { /* _ESP and _ESP_GMAC */
 		/* 32 bit nonce */
-		cdesc->control_data.token[0] = (__force __le32)ctx->nonce;
+		words->token[0] = (__force __le32)ctx->nonce;
 		/* 64 bit IV part */
-		memcpy(&cdesc->control_data.token[1], iv, 8);
+		memcpy(&words->token[1], iv, 8);
 		/* 32 bit counter, start at 0 or 1 (big endian!) */
-		cdesc->control_data.token[3] =
+		words->token[3] =
 			(__force __le32)cpu_to_be32(ctx->ctrinit);
 		return;
 	}
 	if (ctx->xcm == EIP197_XCM_MODE_GCM || ctx->alg == SAFEXCEL_CHACHA20) {
 		/* 96 bit IV part */
-		memcpy(&cdesc->control_data.token[0], iv, 12);
+		memcpy(&words->token[0], iv, 12);
 		/* 32 bit counter, start at 0 or 1 (big endian!) */
-		cdesc->control_data.token[3] =
+		words->token[3] =
 			(__force __le32)cpu_to_be32(ctx->ctrinit);
 		return;
 	}
 	/* CBC */
-	memcpy(cdesc->control_data.token, iv, ctx->blocksz);
+	memcpy(words->token, iv, ctx->blocksz);
 }
 
 static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
@@ -168,13 +177,16 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 				enum safexcel_cipher_direction direction,
 				u32 cryptlen, u32 assoclen, u32 digestsize)
 {
+	struct safexcel_control_words *words =
+		safexcel_cdesc_words(ctx->base.priv, cdesc);
+	__le32 *header = safexcel_cdesc_header(ctx->base.priv, cdesc);
 	int atoksize = 2; /* Start with minimum size */
 	int assocadj = assoclen - ctx->aadskip, aadalign;
 	u32 stat, ins;
 	bool have_data;
 
 	/* Always 4 dwords of embedded IV  for AEAD modes */
-	cdesc->control_data.header |=
+	*header |=
 		le32_encode_bits(EIP197_OPTION_4_TOKEN_IV_CMD,
 				 EIP197_CONTROL_OPTIONS);
 
@@ -185,23 +197,23 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 
 	if (unlikely(ctx->xcm == EIP197_XCM_MODE_CCM)) {
 		/* Construct IV block B0 for the CBC-MAC */
-		u8 *final_iv = (u8 *)cdesc->control_data.token;
+		u8 *final_iv = (u8 *)words->token;
 		u8 *cbcmaciv = (u8 *)&atoken[1];
 		__le32 *aadlen = (__le32 *)&atoken[5];
 
 		if (ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP) {
 			/* Length + nonce */
-			cdesc->control_data.token[0] = (__force __le32)ctx->nonce;
+			words->token[0] = (__force __le32)ctx->nonce;
 			/* Fixup flags byte */
 			*(__le32 *)cbcmaciv =
 				(__force __le32)ctx->nonce |
 				cpu_to_le32(((assocadj > 0) << 6) |
 					    ((digestsize - 2) << 2));
 			/* 64 bit IV part */
-			memcpy(&cdesc->control_data.token[1], iv, 8);
+			memcpy(&words->token[1], iv, 8);
 			memcpy(cbcmaciv + 4, iv, 8);
 			/* Start counter at 0 */
-			cdesc->control_data.token[3] = 0;
+			words->token[3] = 0;
 			/* Message length */
 			*(__be32 *)(cbcmaciv + 12) = cpu_to_be32(cryptlen);
 		} else {
@@ -488,10 +500,12 @@ static int safexcel_context_control(struct safexcel_cipher_ctx *ctx,
 				    struct safexcel_command_desc *cdesc)
 {
 	struct safexcel_crypto_priv *priv = ctx->base.priv;
+	struct safexcel_control_words *words =
+		safexcel_cdesc_words(priv, cdesc);
 	int ctrl_size = ctx->key_len / sizeof(u32);
 	u32 control0;
 
-	cdesc->control_data.control1 = cpu_to_le32(ctx->mode);
+	words->control1 = cpu_to_le32(ctx->mode);
 
 	if (ctx->aead) {
 		/* Take in account the ipad+opad digests */
@@ -583,7 +597,7 @@ static int safexcel_context_control(struct safexcel_cipher_ctx *ctx,
 	}
 
 out:
-	cdesc->control_data.control0 = cpu_to_le32(control0);
+	words->control0 = cpu_to_le32(control0);
 
 	return 0;
 }

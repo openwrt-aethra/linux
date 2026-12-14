@@ -48,8 +48,14 @@ int safexcel_init_ring_descriptors(struct safexcel_crypto_priv *priv,
 	cdesc = cdr->base;
 	atok = cdr->shbase_dma;
 	for (i = 0; i < EIP197_DEFAULT_RING_SIZE; i++) {
-		cdesc->atok_lo = cpu_to_le32(lower_32_bits(atok));
-		cdesc->atok_hi = cpu_to_le32(upper_32_bits(atok));
+		if (priv->flags & EIP97_32BIT_DESC) {
+			struct safexcel_command_desc32 *cdesc32 = (void *)cdesc;
+
+			cdesc32->atok = cpu_to_le32(atok);
+		} else {
+			cdesc->atok_lo = cpu_to_le32(lower_32_bits(atok));
+			cdesc->atok_hi = cpu_to_le32(upper_32_bits(atok));
+		}
 		cdesc = (void *)cdesc + cdr->offset;
 		atok += cdr->shoffset;
 	}
@@ -185,6 +191,7 @@ struct safexcel_command_desc *safexcel_add_cdesc(struct safexcel_crypto_priv *pr
 						 struct safexcel_token **atoken)
 {
 	struct safexcel_command_desc *cdesc;
+	u32 options, header;
 
 	cdesc = safexcel_ring_next_cwptr(priv, &priv->ring[ring_id].cdr,
 					 first, atoken);
@@ -194,29 +201,45 @@ struct safexcel_command_desc *safexcel_add_cdesc(struct safexcel_crypto_priv *pr
 	cdesc->ctrl = le32_encode_bits(data_len, EIP197_DESC_PARTICLE_SIZE) |
 		      le32_encode_bits(last, EIP197_DESC_LAST_SEG) |
 		      le32_encode_bits(first, EIP197_DESC_FIRST_SEG);
+
+	/*
+	 * Note that the length here MUST be >0 or else the EIP(1)97
+	 * may hang. Newer EIP197 firmware actually incorporates this
+	 * fix already, but that doesn't help the EIP97 and we may
+	 * also be running older firmware.
+	 */
+	options = EIP197_OPTION_MAGIC_VALUE | EIP197_OPTION_CTX_CTRL_IN_CMD;
+	/*
+	 * The EIP97 of the GRX500 recognizes a context by its address only and
+	 * would go on with the old key after a change, so always load it.
+	 */
+	if (!(priv->flags & EIP97_32BIT_DESC))
+		options |= EIP197_OPTION_64BIT_CTX | EIP197_OPTION_RC_AUTO;
+	header = FIELD_PREP(EIP197_CONTROL_PACKET_LENGTH, full_data_len ?: 1) |
+		 FIELD_PREP(EIP197_CONTROL_OPTIONS, options) |
+		 FIELD_PREP(EIP197_CONTROL_TYPE, EIP197_TYPE_BCLA);
+
+	if (priv->flags & EIP97_32BIT_DESC) {
+		struct safexcel_command_desc32 *cdesc32 = (void *)cdesc;
+
+		cdesc32->data = cpu_to_le32(data);
+		if (first) {
+			cdesc32->header = cpu_to_le32(header);
+			cdesc32->context = cpu_to_le32(context |
+						       EIP197_CONTEXT_SMALL);
+		}
+
+		return cdesc;
+	}
+
 	cdesc->rsvd = 0;
 	cdesc->data_lo = cpu_to_le32(lower_32_bits(data));
 	cdesc->data_hi = cpu_to_le32(upper_32_bits(data));
 
 	if (first) {
 		struct safexcel_control_data_desc *ctrl = &cdesc->control_data;
-		u32 options = EIP197_OPTION_MAGIC_VALUE |
-			      EIP197_OPTION_64BIT_CTX |
-			      EIP197_OPTION_CTX_CTRL_IN_CMD |
-			      EIP197_OPTION_RC_AUTO;
 
-		/*
-		 * Note that the length here MUST be >0 or else the EIP(1)97
-		 * may hang. Newer EIP197 firmware actually incorporates this
-		 * fix already, but that doesn't help the EIP97 and we may
-		 * also be running older firmware.
-		 */
-		ctrl->header = le32_encode_bits(full_data_len ?: 1,
-						EIP197_CONTROL_PACKET_LENGTH) |
-			       le32_encode_bits(options,
-						EIP197_CONTROL_OPTIONS) |
-			       le32_encode_bits(EIP197_TYPE_BCLA,
-						EIP197_CONTROL_TYPE);
+		ctrl->header = cpu_to_le32(header);
 		ctrl->context_lo = cpu_to_le32(lower_32_bits(context) |
 					       EIP197_CONTEXT_SMALL);
 		ctrl->context_hi = cpu_to_le32(upper_32_bits(context));
@@ -246,9 +269,15 @@ struct safexcel_result_desc *safexcel_add_rdesc(struct safexcel_crypto_priv *pri
 		      le32_encode_bits(first, EIP197_DESC_FIRST_SEG) |
 		      le32_encode_bits(EIP197_RD64_RESULT_SIZE,
 				       EIP197_RD_RESULT_SIZE);
-	rdesc->rsvd = 0;
-	rdesc->data_lo = cpu_to_le32(lower_32_bits(data));
-	rdesc->data_hi = cpu_to_le32(upper_32_bits(data));
+	if (priv->flags & EIP97_32BIT_DESC) {
+		struct safexcel_result_desc32 *rdesc32 = (void *)rdesc;
+
+		rdesc32->data = cpu_to_le32(data);
+	} else {
+		rdesc->rsvd = 0;
+		rdesc->data_lo = cpu_to_le32(lower_32_bits(data));
+		rdesc->data_hi = cpu_to_le32(upper_32_bits(data));
+	}
 
 	/* Clear length and assume errors - HW will clear if not the case */
 	rtoken->status = cpu_to_le32(EIP197_RESULT_ERROR_CODE);

@@ -41,6 +41,9 @@
 #define EIP206_OPT_ICE_TYPE(n)			((n>>8)&3)
 #define EIP206_OPT_OCE_TYPE(n)			((n>>10)&3)
 
+/* EIP97 OPTIONS ENCODING */
+#define EIP97_OPT_IN_DBUF(n)			(((n) >> 8) & 15)
+
 /* EIP197 OPTIONS ENCODING */
 #define EIP197_OPT_HAS_TRC			BIT(31)
 
@@ -221,6 +224,9 @@
 #define EIP197_CDR_DESC_MODE_ADCP		BIT(30)
 
 /* EIP197_HIA_xDR_DMA_CFG */
+#define EIP197_HIA_xDR_CFG_SWAP_DESC		BIT(0)
+#define EIP197_HIA_xDR_CFG_SWAP_DATA		BIT(8)
+#define EIP197_HIA_CDR_CFG_SWAP_TOKEN		BIT(16)
 #define EIP197_HIA_xDR_WR_RES_BUF		BIT(22)
 #define EIP197_HIA_xDR_WR_CTRL_BUF		BIT(23)
 #define EIP197_HIA_xDR_WR_OWN_BUF		BIT(24)
@@ -315,6 +321,7 @@
 #define WR_CACHE_4BITS				(WR_CACHE_3BITS << 1 | BIT(0))
 #define EIP197_MST_CTRL_RD_CACHE(n)		(((n) & 0xf) << 0)
 #define EIP197_MST_CTRL_WD_CACHE(n)		(((n) & 0xf) << 4)
+#define EIP97_MST_CTRL_SWAP_CONTEXT		BIT(8)
 #define EIP197_MST_CTRL_TX_MAX_CMD(n)		(((n) & 0xf) << 20)
 #define EIP197_MST_CTRL_BYTE_SWAP		BIT(24)
 #define EIP197_MST_CTRL_NO_BYTE_SWAP		BIT(25)
@@ -583,6 +590,13 @@ static inline void eip197_noop_token(struct safexcel_token *token)
 #define EIP197_TOKEN_INS_LAST			BIT(8)
 
 /* Processing Engine Control Data  */
+struct safexcel_control_words {
+	__le32 control0;
+	__le32 control1;
+
+	__le32 token[EIP197_EMB_TOKENS];
+} __packed;
+
 struct safexcel_control_data_desc {
 	__le32 header;
 	__le32 application_id;
@@ -590,10 +604,7 @@ struct safexcel_control_data_desc {
 	__le32 context_lo;
 	__le32 context_hi;
 
-	__le32 control0;
-	__le32 control1;
-
-	__le32 token[EIP197_EMB_TOKENS];
+	struct safexcel_control_words words;
 } __packed;
 
 /* Processing Engine Control Data, header */
@@ -629,6 +640,29 @@ struct safexcel_command_desc {
 
 #define EIP197_CD64_FETCH_SIZE		(sizeof(struct safexcel_command_desc) /\
 					sizeof(u32))
+
+/* Descriptors of engines without 64 bit addressing */
+struct safexcel_command_desc32 {
+	__le32 ctrl;
+	__le32 data;
+	__le32 atok;
+
+	__le32 header;
+	__le32 application_id;
+	__le32 context;
+
+	struct safexcel_control_words words;
+} __packed;
+
+struct safexcel_result_desc32 {
+	__le32 ctrl;
+	__le32 data;
+} __packed;
+
+#define EIP197_CD32_FETCH_SIZE		(sizeof(struct safexcel_command_desc32) /\
+					 sizeof(u32))
+#define EIP197_RD32_FETCH_SIZE		(sizeof(struct safexcel_result_desc32) /\
+					 sizeof(u32))
 
 /*
  * Internal structures & functions
@@ -676,6 +710,8 @@ struct safexcel_config {
 	u32 cd_size;
 	u32 cd_offset;
 	u32 cdsh_offset;
+	u32 header_offset;
+	u32 words_offset;
 
 	u32 rd_size;
 	u32 rd_offset;
@@ -729,6 +765,7 @@ enum safexcel_eip_version {
 	EIP197D_MRVL,
 	EIP197_DEVBRD,
 	EIP197C_MXL,
+	EIP97_GRX500,
 };
 
 struct safexcel_priv_data {
@@ -792,6 +829,7 @@ enum safexcel_flags {
 	EIP197_ICE		= BIT(3),
 	EIP197_SIMPLE_TRC	= BIT(4),
 	EIP197_OCE		= BIT(5),
+	EIP97_32BIT_DESC	= BIT(6),
 };
 
 struct safexcel_hwconfig {
@@ -809,6 +847,7 @@ struct safexcel_hwconfig {
 	int hwnumpes;
 	int hwnumrings;
 	int hwnumraic;
+	int hwindbuf;
 };
 
 struct safexcel_crypto_priv {
@@ -830,6 +869,20 @@ struct safexcel_crypto_priv {
 
 	struct safexcel_ring *ring;
 };
+
+static inline __le32 *
+safexcel_cdesc_header(struct safexcel_crypto_priv *priv,
+		      struct safexcel_command_desc *cdesc)
+{
+	return (void *)cdesc + priv->config.header_offset;
+}
+
+static inline struct safexcel_control_words *
+safexcel_cdesc_words(struct safexcel_crypto_priv *priv,
+		     struct safexcel_command_desc *cdesc)
+{
+	return (void *)cdesc + priv->config.words_offset;
+}
 
 struct safexcel_context {
 	int (*send)(struct crypto_async_request *req, int ring,

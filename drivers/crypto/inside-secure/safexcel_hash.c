@@ -73,12 +73,11 @@ static inline u64 safexcel_queued_len(struct safexcel_ahash_req *req)
 	return req->len - req->processed;
 }
 
-static void safexcel_hash_token(struct safexcel_command_desc *cdesc,
+static void safexcel_hash_token(struct safexcel_control_words *words,
 				u32 input_length, u32 result_length,
 				bool cbcmac)
 {
-	struct safexcel_token *token =
-		(struct safexcel_token *)cdesc->control_data.token;
+	struct safexcel_token *token = (struct safexcel_token *)words->token;
 	u32 pad = input_length & 15;
 
 	if (unlikely(cbcmac && pad)) {
@@ -105,7 +104,7 @@ static void safexcel_hash_token(struct safexcel_command_desc *cdesc,
 
 static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
 				     struct safexcel_ahash_req *req,
-				     struct safexcel_command_desc *cdesc)
+				     struct safexcel_control_words *words)
 {
 	struct safexcel_crypto_priv *priv = ctx->base.priv;
 	u32 control0 = ctx->alg;
@@ -218,8 +217,8 @@ static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
 	}
 
 out:
-	cdesc->control_data.control0 = cpu_to_le32(control0);
-	cdesc->control_data.control1 = cpu_to_le32(control1);
+	words->control0 = cpu_to_le32(control0);
+	words->control1 = cpu_to_le32(control1);
 }
 
 static int safexcel_ahash_enqueue(struct ahash_request *areq);
@@ -313,6 +312,7 @@ static int safexcel_ahash_send_req(struct crypto_async_request *async, int ring,
 	struct safexcel_ahash_ctx *ctx = crypto_ahash_ctx(crypto_ahash_reqtfm(areq));
 	struct safexcel_crypto_priv *priv = ctx->base.priv;
 	struct safexcel_command_desc *cdesc, *first_cdesc = NULL;
+	struct safexcel_control_words *words;
 	struct safexcel_result_desc *rdesc;
 	struct scatterlist *sg;
 	struct safexcel_token *dmmy;
@@ -461,10 +461,11 @@ static int safexcel_ahash_send_req(struct crypto_async_request *async, int ring,
 
 send_command:
 	/* Setup the context options */
-	safexcel_context_control(ctx, req, first_cdesc);
+	words = safexcel_cdesc_words(priv, first_cdesc);
+	safexcel_context_control(ctx, req, words);
 
 	/* Add the token */
-	safexcel_hash_token(first_cdesc, len, req->digest_sz, ctx->cbcmac);
+	safexcel_hash_token(words, len, req->digest_sz, ctx->cbcmac);
 
 	req->result_dma = dma_map_single(priv->dev, req->state, req->digest_sz,
 					 DMA_FROM_DEVICE);
