@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mfd/intel,grx500-chiptop.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Intel GRX500 Chiptop System Controller
+
+maintainers:
+  - linux-mips@vger.kernel.org
+
+description:
+  Miscellaneous system registers, such as the byte order of the bus interfaces,
+  the interface multiplexing of the PCIe and USB controllers and the temperature
+  sensors.
+
+properties:
+  compatible:
+    items:
+      - const: intel,grx500-chiptop
+      - const: syscon
+      - const: simple-mfd
+
+  reg:
+    maxItems: 1
+
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 1
+
+patternProperties:
+  "^thermal-sensor@[0-9a-f]+$":
+    $ref: /schemas/thermal/intel,grx500-thermal.yaml#
+
+required:
+  - compatible
+  - reg
+  - "#address-cells"
+  - "#size-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/interrupt-controller/mips-gic.h>
+
+    syscon@16080000 {
+        compatible = "intel,grx500-chiptop", "syscon", "simple-mfd";
+        reg = <0x16080000 0x1000>;
+        #address-cells = <1>;
+        #size-cells = <1>;
+
+        thermal-sensor@100 {
+            compatible = "intel,grx500-thermal";
+            reg = <0x100 0x8>;
+            interrupts = <GIC_SHARED 19 IRQ_TYPE_LEVEL_HIGH>;
+            #thermal-sensor-cells = <1>;
+        };
+    };
