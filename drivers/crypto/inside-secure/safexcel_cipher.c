@@ -1068,6 +1068,11 @@ static int safexcel_skcipher_send(struct crypto_async_request *async, int ring,
 		ret = safexcel_send_req(async, ring, sreq, req->src,
 					req->dst, req->cryptlen, 0, 0, input_iv,
 					commands, results);
+
+		/* Without room in the ring, the request is sent again later */
+		if (ret)
+			memcpy(req->iv, input_iv,
+			       crypto_skcipher_ivsize(skcipher));
 	}
 
 	sreq->rdescs = *results;
