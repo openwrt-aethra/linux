@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/intel,grx500-cgu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Intel GRX500 Clock Generation Unit
+
+maintainers:
+  - rw-r-r-0644 <rw-r-r-0644@proton.me>
+
+description:
+  The Clock Generation Unit (CGU) of the Intel GRX500 SoC makes the clocks of the
+  CPU and of the buses out of a crystal with PLLs, dividers and multiplexers, and
+  has gates for the clocks of the peripherals. The
+  boot loader configures it, and the frequency of the CPU differs between boot
+  loaders and boards. The available clocks are defined in
+  <dt-bindings/clock/intel,grx500-cgu.h>.
+
+properties:
+  compatible:
+    const: intel,grx500-cgu
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: Crystal, 40 MHz
+
+  '#clock-cells':
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - '#clock-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    clock-controller@16200000 {
+        compatible = "intel,grx500-cgu";
+        reg = <0x16200000 0x200>;
+        clocks = <&xtal>;
+        #clock-cells = <1>;
+    };
