@@ -12,6 +12,8 @@ struct gswip_priv;
 #define GRX500_WAN_PORT			15
 
 /* PMAC registers, in the switch register range */
+#define GRX500_PMAC_CTRL_0		0xd03
+#define  GRX500_PMAC_CTRL_0_PADEN	BIT(8)
 #define GRX500_PMAC_CTRL_4		0xd07
 #define  GRX500_PMAC_CTRL_4_FLAGEN	BIT(0)
 #define GRX500_PMAC_TBL_VAL(n)		(0xd44 - (n))
