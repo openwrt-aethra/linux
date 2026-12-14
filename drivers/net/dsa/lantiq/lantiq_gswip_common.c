@@ -126,32 +126,36 @@ static void gswip_mii_mask_cfg(struct gswip_priv *priv, u32 mask, u32 set,
 			  set);
 }
 
-static int gswip_mdio_poll(struct gswip_priv *priv)
+/* Start an access to a PHY and wait until it is done */
+static int gswip_mdio_request(struct mii_bus *bus, int addr, int reg, u32 cmd)
 {
+	struct gswip_priv *priv = bus->priv;
 	u32 ctrl;
+	int err;
 
-	return regmap_read_poll_timeout(priv->mdio, GSWIP_MDIO_CTRL, ctrl,
-					!(ctrl & GSWIP_MDIO_CTRL_BUSY), 40, 4000);
+	regmap_write(priv->mdio, GSWIP_MDIO_CTRL, GSWIP_MDIO_CTRL_BUSY | cmd |
+		     ((addr & GSWIP_MDIO_CTRL_PHYAD_MASK) << GSWIP_MDIO_CTRL_PHYAD_SHIFT) |
+		     (reg & GSWIP_MDIO_CTRL_REGAD_MASK));
+
+	/* The MDIO master runs with the slow MDIO clock, and BUSY reads as 0
+	 * until it has seen the request
+	 */
+	usleep_range(20, 40);
+	err = regmap_read_poll_timeout(priv->mdio, GSWIP_MDIO_CTRL, ctrl,
+				       !(ctrl & GSWIP_MDIO_CTRL_BUSY), 40, 4000);
+	if (err)
+		dev_err(&bus->dev, "waiting for MDIO bus busy timed out\n");
+
+	return err;
 }
 
 static int gswip_mdio_wr(struct mii_bus *bus, int addr, int reg, u16 val)
 {
 	struct gswip_priv *priv = bus->priv;
-	int err;
-
-	err = gswip_mdio_poll(priv);
-	if (err) {
-		dev_err(&bus->dev, "waiting for MDIO bus busy timed out\n");
-		return err;
-	}
 
 	regmap_write(priv->mdio, GSWIP_MDIO_WRITE, val);
-	regmap_write(priv->mdio, GSWIP_MDIO_CTRL,
-		     GSWIP_MDIO_CTRL_BUSY | GSWIP_MDIO_CTRL_WR |
-		     ((addr & GSWIP_MDIO_CTRL_PHYAD_MASK) << GSWIP_MDIO_CTRL_PHYAD_SHIFT) |
-		     (reg & GSWIP_MDIO_CTRL_REGAD_MASK));
 
-	return 0;
+	return gswip_mdio_request(bus, addr, reg, GSWIP_MDIO_CTRL_WR);
 }
 
 static int gswip_mdio_rd(struct mii_bus *bus, int addr, int reg)
@@ -160,22 +164,9 @@ static int gswip_mdio_rd(struct mii_bus *bus, int addr, int reg)
 	u32 val;
 	int err;
 
-	err = gswip_mdio_poll(priv);
-	if (err) {
-		dev_err(&bus->dev, "waiting for MDIO bus busy timed out\n");
+	err = gswip_mdio_request(bus, addr, reg, GSWIP_MDIO_CTRL_RD);
+	if (err)
 		return err;
-	}
-
-	regmap_write(priv->mdio, GSWIP_MDIO_CTRL,
-		     GSWIP_MDIO_CTRL_BUSY | GSWIP_MDIO_CTRL_RD |
-		     ((addr & GSWIP_MDIO_CTRL_PHYAD_MASK) << GSWIP_MDIO_CTRL_PHYAD_SHIFT) |
-		     (reg & GSWIP_MDIO_CTRL_REGAD_MASK));
-
-	err = gswip_mdio_poll(priv);
-	if (err) {
-		dev_err(&bus->dev, "waiting for MDIO bus busy timed out\n");
-		return err;
-	}
 
 	err = regmap_read(priv->mdio, GSWIP_MDIO_READ, &val);
 	if (err)
