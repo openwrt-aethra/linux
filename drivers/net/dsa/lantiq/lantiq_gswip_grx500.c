@@ -199,6 +199,13 @@ static int grx500_setup(struct dsa_switch *ds)
 	regmap_set_bits(priv->mdio, GRX500_TOP_MDC_CFG1,
 			GRX500_TOP_MDC_CFG1_MCEN);
 
+	/* GSWIP 3.0 comes out of reset with VLAN tables that are indexed by the
+	 * VID. The common code refers to the entries of the active VLAN table,
+	 * like on GSWIP 2.1. Without this, all ports share FID 0.
+	 */
+	regmap_clear_bits(priv->gswip, GSWIP_PCE_GCTRL_1,
+			  GSWIP_PCE_GCTRL_1_VLANMD);
+
 	err = grx500_pmac_setup(priv);
 	if (err)
 		dev_err(priv->dev, "PMAC setup failed: %d\n", err);
