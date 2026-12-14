@@ -55,15 +55,15 @@ properties:
         const: 0
 
     patternProperties:
-      "^led@[0-2]$":
+      "^led@1?[0-9a-f]$":
         $ref: common.yaml#
         unevaluatedProperties: false
 
         properties:
           reg:
-            description: Index of the LED.
+            description: Output of the controller the LED is connected to.
             minimum: 0
-            maximum: 2
+            maximum: 31
 
           led-gpios:
             maxItems: 1
@@ -125,8 +125,8 @@ examples:
           led-gpios = <&ssogpio 0 0>;
         };
 
-        led@2 {
-          reg = <2>;
+        led@17 {
+          reg = <23>;
           function = LED_FUNCTION_POWER;
           color = <LED_COLOR_ID_GREEN>;
           led-gpios = <&ssogpio 23 0>;
