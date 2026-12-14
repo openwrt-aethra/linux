@@ -265,6 +265,16 @@ config COMMON_CLK_FSL_SAI
 	  purpose clock output. Ideally, it can be used to drive an audio
 	  codec (sometimes known as MCLK).
 
+config COMMON_CLK_GRX500
+	bool "Clock driver for the Intel GRX500 SoC"
+	depends on MACH_INTEL_GRX500 || COMPILE_TEST
+	default MACH_INTEL_GRX500
+	help
+	  This driver provides the clocks of the CPU and the buses of the Intel
+	  (formerly Lantiq) GRX500 SoC, and switches the clocks of the
+	  peripherals. The PLLs of the CPU and the buses stay as the boot
+	  loader has configured them.
+
 config COMMON_CLK_GEMINI
 	bool "Clock driver for Cortina Systems Gemini SoC"
 	depends on ARCH_GEMINI || COMPILE_TEST
