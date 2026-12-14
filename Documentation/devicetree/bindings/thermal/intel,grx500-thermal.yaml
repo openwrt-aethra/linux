@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/intel,grx500-thermal.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Intel GRX500 Thermal Sensors
+
+maintainers:
+  - linux-mips@vger.kernel.org
+
+description:
+  The Intel GRX500 SoCs have two temperature sensors with a common converter.
+  Its registers are in the chiptop system controller, see
+  Documentation/devicetree/bindings/mfd/intel,grx500-chiptop.yaml for an example.
+
+allOf:
+  - $ref: thermal-sensor.yaml#
+
+properties:
+  compatible:
+    const: intel,grx500-thermal
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+    description: Overheat interrupt
+
+  "#thermal-sensor-cells":
+    const: 1
+    description: Number of the sensor, 0 or 1
+
+required:
+  - compatible
+  - reg
+  - "#thermal-sensor-cells"
+
+additionalProperties: false
