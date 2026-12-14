@@ -431,6 +431,13 @@ static int gswip_port_setup(struct dsa_switch *ds, int port)
 		err = gswip_add_single_port_br(priv, port, true);
 		if (err)
 			return err;
+
+		/* DSA expects that standalone ports do not learn addresses,
+		 * and enables the learning when the port joins a bridge
+		 */
+		err = gswip_port_set_learning(priv, port, false);
+		if (err && err != -EOPNOTSUPP)
+			return err;
 	}
 
 	return 0;
