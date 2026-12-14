@@ -1194,12 +1194,18 @@ static int safexcel_queue_req(struct crypto_async_request *base,
 
 static int safexcel_encrypt(struct skcipher_request *req)
 {
+	if (!req->cryptlen)
+		return 0;
+
 	return safexcel_queue_req(&req->base, skcipher_request_ctx(req),
 			SAFEXCEL_ENCRYPT);
 }
 
 static int safexcel_decrypt(struct skcipher_request *req)
 {
+	if (!req->cryptlen)
+		return 0;
+
 	return safexcel_queue_req(&req->base, skcipher_request_ctx(req),
 			SAFEXCEL_DECRYPT);
 }
@@ -3021,8 +3027,7 @@ static int safexcel_sm4_blk_encrypt(struct skcipher_request *req)
 	if (req->cryptlen & (SM4_BLOCK_SIZE - 1))
 		return -EINVAL;
 	else
-		return safexcel_queue_req(&req->base, skcipher_request_ctx(req),
-					  SAFEXCEL_ENCRYPT);
+		return safexcel_encrypt(req);
 }
 
 static int safexcel_sm4_blk_decrypt(struct skcipher_request *req)
@@ -3031,8 +3036,7 @@ static int safexcel_sm4_blk_decrypt(struct skcipher_request *req)
 	if (req->cryptlen & (SM4_BLOCK_SIZE - 1))
 		return -EINVAL;
 	else
-		return safexcel_queue_req(&req->base, skcipher_request_ctx(req),
-					  SAFEXCEL_DECRYPT);
+		return safexcel_decrypt(req);
 }
 
 static int safexcel_skcipher_sm4_ecb_cra_init(struct crypto_tfm *tfm)
