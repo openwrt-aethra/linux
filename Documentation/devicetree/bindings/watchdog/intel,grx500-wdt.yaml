@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/watchdog/intel,grx500-wdt.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Intel GRX500 Watchdog Timer
+
+maintainers:
+  - rw-r-r-0644 <rw-r-r-0644@proton.me>
+
+description:
+  The GRX500 SoC uses the watchdogs of the MIPS Global Interrupt Controller,
+  one in each virtual processor. Their registers are part of the registers the
+  GIC has for each virtual processor, so this is a child node of the GIC. The
+  Reset Controller Unit (RCU) of the SoC turns their reset requests into a reset
+  of the SoC.
+
+allOf:
+  - $ref: watchdog.yaml#
+
+properties:
+  compatible:
+    const: intel,grx500-wdt
+
+  interrupts:
+    maxItems: 1
+    description:
+      Local interrupt of the GIC which the watchdogs raise when they expire for
+      the first time
+
+  clocks:
+    maxItems: 1
+    description: Clock of the watchdog counters
+
+  intel,rcu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle of the Reset Controller Unit
+
+required:
+  - compatible
+  - clocks
+  - intel,rcu
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/interrupt-controller/mips-gic.h>
+
+    interrupt-controller {
+        compatible = "mti,gic";
+        interrupt-controller;
+        #interrupt-cells = <3>;
+
+        watchdog {
+            compatible = "intel,grx500-wdt";
+            interrupts = <GIC_LOCAL 0 IRQ_TYPE_NONE>;
+            clocks = <&cpuclk>;
+            intel,rcu = <&rcu>;
+        };
+    };

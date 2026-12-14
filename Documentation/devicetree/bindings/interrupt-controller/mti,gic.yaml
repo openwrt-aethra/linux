@@ -70,7 +70,7 @@ properties:
     type: object
     description: |
       MIPS GIC includes a free-running global timer, per-CPU count/compare
-      timers, and a watchdog. Currently only the GIC Timer is supported.
+      timers, and a watchdog. This is the node of the GIC Timer.
     properties:
       compatible:
         const: mti,gic-timer
@@ -97,6 +97,9 @@ properties:
           - clock-frequency
 
     additionalProperties: false
+
+  watchdog:
+    $ref: /schemas/watchdog/intel,grx500-wdt.yaml#
 
 additionalProperties: false
 
