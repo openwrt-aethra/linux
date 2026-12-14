@@ -15,6 +15,7 @@
 #include <crypto/sha2.h>
 #include <crypto/sha3.h>
 #include <crypto/skcipher.h>
+#include <linux/bitfield.h>
 #include <linux/types.h>
 
 #define EIP197_HIA_VERSION_BE			0xca35
@@ -494,41 +495,33 @@ struct safexcel_context_record {
 
 /* Result data */
 struct result_data_desc {
-	u32 packet_length:17;
-	u32 error_code:15;
-
-	u32 bypass_length:4;
-	u32 e15:1;
-	u32 rsvd0:16;
-	u32 hash_bytes:1;
-	u32 hash_length:6;
-	u32 generic_bytes:1;
-	u32 checksum:1;
-	u32 next_header:1;
-	u32 length:1;
-
-	u16 application_id;
-	u16 rsvd1;
-
-	u32 rsvd2[5];
+	__le32 status;
+	__le32 info;
+	__le32 application_id;
+	__le32 rsvd[5];
 } __packed;
 
+/* Result data, status */
+#define EIP197_RESULT_PACKET_LENGTH	GENMASK(16, 0)
+#define EIP197_RESULT_ERROR_CODE	GENMASK(31, 17)
 
 /* Basic Result Descriptor format */
 struct safexcel_result_desc {
-	u32 particle_size:17;
-	u8 rsvd0:3;
-	u8 descriptor_overflow:1;
-	u8 buffer_overflow:1;
-	u8 last_seg:1;
-	u8 first_seg:1;
-	u16 result_size:8;
+	__le32 ctrl;
+	__le32 rsvd;
 
-	u32 rsvd1;
-
-	u32 data_lo;
-	u32 data_hi;
+	__le32 data_lo;
+	__le32 data_hi;
 } __packed;
+
+/* First word of the command and result descriptors */
+#define EIP197_DESC_PARTICLE_SIZE	GENMASK(16, 0)
+#define EIP197_DESC_LAST_SEG		BIT(22)
+#define EIP197_DESC_FIRST_SEG		BIT(23)
+#define EIP197_CD_ADD_CDATA_SIZE	GENMASK(31, 24)
+#define EIP197_RD_DESC_OVERFLOW		BIT(20)
+#define EIP197_RD_BUF_OVERFLOW		BIT(21)
+#define EIP197_RD_RESULT_SIZE		GENMASK(31, 24)
 
 /*
  * The EIP(1)97 only needs to fetch the descriptor part of
@@ -540,11 +533,13 @@ struct safexcel_result_desc {
 					 sizeof(u32))
 
 struct safexcel_token {
-	u32 packet_length:17;
-	u8 stat:2;
-	u16 instructions:9;
-	u8 opcode:4;
+	__le32 word;
 } __packed;
+
+#define EIP197_TOKEN_PACKET_LENGTH		GENMASK(16, 0)
+#define EIP197_TOKEN_STAT			GENMASK(18, 17)
+#define EIP197_TOKEN_INSTRUCTIONS		GENMASK(27, 19)
+#define EIP197_TOKEN_OPCODE			GENMASK(31, 28)
 
 #define EIP197_TOKEN_HASH_RESULT_VERIFY		BIT(16)
 
@@ -563,12 +558,18 @@ struct safexcel_token {
 #define EIP197_TOKEN_OPCODE_CTX_ACCESS		0xe
 #define EIP197_TOKEN_OPCODE_BYPASS		GENMASK(3, 0)
 
+static inline void eip197_set_token(struct safexcel_token *token, u32 opcode,
+				    u32 length, u32 stat, u32 instructions)
+{
+	token->word = le32_encode_bits(opcode, EIP197_TOKEN_OPCODE) |
+		      le32_encode_bits(length, EIP197_TOKEN_PACKET_LENGTH) |
+		      le32_encode_bits(stat, EIP197_TOKEN_STAT) |
+		      le32_encode_bits(instructions, EIP197_TOKEN_INSTRUCTIONS);
+}
+
 static inline void eip197_noop_token(struct safexcel_token *token)
 {
-	token->opcode = EIP197_TOKEN_OPCODE_NOOP;
-	token->packet_length = BIT(2);
-	token->stat = 0;
-	token->instructions = 0;
+	eip197_set_token(token, EIP197_TOKEN_OPCODE_NOOP, BIT(2), 0, 0);
 }
 
 /* Instructions */
@@ -583,21 +584,22 @@ static inline void eip197_noop_token(struct safexcel_token *token)
 
 /* Processing Engine Control Data  */
 struct safexcel_control_data_desc {
-	u32 packet_length:17;
-	u16 options:13;
-	u8 type:2;
+	__le32 header;
+	__le32 application_id;
 
-	u16 application_id;
-	u16 rsvd;
+	__le32 context_lo;
+	__le32 context_hi;
 
-	u32 context_lo;
-	u32 context_hi;
+	__le32 control0;
+	__le32 control1;
 
-	u32 control0;
-	u32 control1;
-
-	u32 token[EIP197_EMB_TOKENS];
+	__le32 token[EIP197_EMB_TOKENS];
 } __packed;
+
+/* Processing Engine Control Data, header */
+#define EIP197_CONTROL_PACKET_LENGTH	GENMASK(16, 0)
+#define EIP197_CONTROL_OPTIONS		GENMASK(29, 17)
+#define EIP197_CONTROL_TYPE		GENMASK(31, 30)
 
 #define EIP197_OPTION_MAGIC_VALUE	BIT(0)
 #define EIP197_OPTION_64BIT_CTX		BIT(1)
@@ -613,19 +615,14 @@ struct safexcel_control_data_desc {
 
 /* Basic Command Descriptor format */
 struct safexcel_command_desc {
-	u32 particle_size:17;
-	u8 rsvd0:5;
-	u8 last_seg:1;
-	u8 first_seg:1;
-	u8 additional_cdata_size:8;
+	__le32 ctrl;
+	__le32 rsvd;
 
-	u32 rsvd1;
+	__le32 data_lo;
+	__le32 data_hi;
 
-	u32 data_lo;
-	u32 data_hi;
-
-	u32 atok_lo;
-	u32 atok_hi;
+	__le32 atok_lo;
+	__le32 atok_hi;
 
 	struct safexcel_control_data_desc control_data;
 } __packed;

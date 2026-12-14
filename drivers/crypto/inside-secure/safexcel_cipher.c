@@ -78,26 +78,32 @@ static int safexcel_skcipher_iv(struct safexcel_cipher_ctx *ctx, u8 *iv,
 				struct safexcel_command_desc *cdesc)
 {
 	if (ctx->mode == CONTEXT_CONTROL_CRYPTO_MODE_CTR_LOAD) {
-		cdesc->control_data.options |= EIP197_OPTION_4_TOKEN_IV_CMD;
+		cdesc->control_data.header |=
+			le32_encode_bits(EIP197_OPTION_4_TOKEN_IV_CMD,
+					 EIP197_CONTROL_OPTIONS);
 		/* 32 bit nonce */
-		cdesc->control_data.token[0] = ctx->nonce;
+		cdesc->control_data.token[0] = (__force __le32)ctx->nonce;
 		/* 64 bit IV part */
 		memcpy(&cdesc->control_data.token[1], iv, 8);
 		/* 32 bit counter, start at 0 or 1 (big endian!) */
 		cdesc->control_data.token[3] =
-			(__force u32)cpu_to_be32(ctx->ctrinit);
+			(__force __le32)cpu_to_be32(ctx->ctrinit);
 		return 4;
 	}
 	if (ctx->alg == SAFEXCEL_CHACHA20) {
-		cdesc->control_data.options |= EIP197_OPTION_4_TOKEN_IV_CMD;
+		cdesc->control_data.header |=
+			le32_encode_bits(EIP197_OPTION_4_TOKEN_IV_CMD,
+					 EIP197_CONTROL_OPTIONS);
 		/* 96 bit nonce part */
 		memcpy(&cdesc->control_data.token[0], &iv[4], 12);
 		/* 32 bit counter */
-		cdesc->control_data.token[3] = *(u32 *)iv;
+		cdesc->control_data.token[3] = *(__le32 *)iv;
 		return 4;
 	}
 
-	cdesc->control_data.options |= ctx->ivmask;
+	cdesc->control_data.header |=
+		le32_encode_bits(ctx->ivmask,
+				 EIP197_CONTROL_OPTIONS);
 	memcpy(cdesc->control_data.token, iv, ctx->blocksz);
 	return ctx->blocksz / sizeof(u32);
 }
@@ -113,7 +119,7 @@ static void safexcel_skcipher_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 	ivlen = safexcel_skcipher_iv(ctx, iv, cdesc);
 	if (ivlen == 4) {
 		/* No space in cdesc, instruction moves to atoken */
-		cdesc->additional_cdata_size = 1;
+		le32p_replace_bits(&cdesc->ctrl, 1, EIP197_CD_ADD_CDATA_SIZE);
 		token = atoken;
 	} else {
 		/* Everything fits in cdesc */
@@ -122,13 +128,12 @@ static void safexcel_skcipher_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 		eip197_noop_token(&token[1]);
 	}
 
-	token->opcode = EIP197_TOKEN_OPCODE_DIRECTION;
-	token->packet_length = length;
-	token->stat = EIP197_TOKEN_STAT_LAST_PACKET |
-		      EIP197_TOKEN_STAT_LAST_HASH;
-	token->instructions = EIP197_TOKEN_INS_LAST |
-			      EIP197_TOKEN_INS_TYPE_CRYPTO |
-			      EIP197_TOKEN_INS_TYPE_OUTPUT;
+	eip197_set_token(token, EIP197_TOKEN_OPCODE_DIRECTION, length,
+			 EIP197_TOKEN_STAT_LAST_PACKET |
+			 EIP197_TOKEN_STAT_LAST_HASH,
+			 EIP197_TOKEN_INS_LAST |
+			 EIP197_TOKEN_INS_TYPE_CRYPTO |
+			 EIP197_TOKEN_INS_TYPE_OUTPUT);
 }
 
 static void safexcel_aead_iv(struct safexcel_cipher_ctx *ctx, u8 *iv,
@@ -137,12 +142,12 @@ static void safexcel_aead_iv(struct safexcel_cipher_ctx *ctx, u8 *iv,
 	if (ctx->mode == CONTEXT_CONTROL_CRYPTO_MODE_CTR_LOAD ||
 	    ctx->aead & EIP197_AEAD_TYPE_IPSEC_ESP) { /* _ESP and _ESP_GMAC */
 		/* 32 bit nonce */
-		cdesc->control_data.token[0] = ctx->nonce;
+		cdesc->control_data.token[0] = (__force __le32)ctx->nonce;
 		/* 64 bit IV part */
 		memcpy(&cdesc->control_data.token[1], iv, 8);
 		/* 32 bit counter, start at 0 or 1 (big endian!) */
 		cdesc->control_data.token[3] =
-			(__force u32)cpu_to_be32(ctx->ctrinit);
+			(__force __le32)cpu_to_be32(ctx->ctrinit);
 		return;
 	}
 	if (ctx->xcm == EIP197_XCM_MODE_GCM || ctx->alg == SAFEXCEL_CHACHA20) {
@@ -150,7 +155,7 @@ static void safexcel_aead_iv(struct safexcel_cipher_ctx *ctx, u8 *iv,
 		memcpy(&cdesc->control_data.token[0], iv, 12);
 		/* 32 bit counter, start at 0 or 1 (big endian!) */
 		cdesc->control_data.token[3] =
-			(__force u32)cpu_to_be32(ctx->ctrinit);
+			(__force __le32)cpu_to_be32(ctx->ctrinit);
 		return;
 	}
 	/* CBC */
@@ -163,15 +168,20 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 				enum safexcel_cipher_direction direction,
 				u32 cryptlen, u32 assoclen, u32 digestsize)
 {
-	struct safexcel_token *aadref;
 	int atoksize = 2; /* Start with minimum size */
 	int assocadj = assoclen - ctx->aadskip, aadalign;
+	u32 stat, ins;
+	bool have_data;
 
 	/* Always 4 dwords of embedded IV  for AEAD modes */
-	cdesc->control_data.options |= EIP197_OPTION_4_TOKEN_IV_CMD;
+	cdesc->control_data.header |=
+		le32_encode_bits(EIP197_OPTION_4_TOKEN_IV_CMD,
+				 EIP197_CONTROL_OPTIONS);
 
 	if (direction == SAFEXCEL_DECRYPT)
 		cryptlen -= digestsize;
+
+	have_data = cryptlen || ctx->alg == SAFEXCEL_CHACHA20;
 
 	if (unlikely(ctx->xcm == EIP197_XCM_MODE_CCM)) {
 		/* Construct IV block B0 for the CBC-MAC */
@@ -181,7 +191,7 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 
 		if (ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP) {
 			/* Length + nonce */
-			cdesc->control_data.token[0] = ctx->nonce;
+			cdesc->control_data.token[0] = (__force __le32)ctx->nonce;
 			/* Fixup flags byte */
 			*(__le32 *)cbcmaciv =
 				cpu_to_le32(ctx->nonce |
@@ -209,12 +219,10 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 			cbcmaciv[15] = cryptlen & 255;
 		}
 
-		atoken->opcode = EIP197_TOKEN_OPCODE_INSERT;
-		atoken->packet_length = AES_BLOCK_SIZE +
-					((assocadj > 0) << 1);
-		atoken->stat = 0;
-		atoken->instructions = EIP197_TOKEN_INS_ORIGIN_TOKEN |
-				       EIP197_TOKEN_INS_TYPE_HASH;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_INSERT,
+				 AES_BLOCK_SIZE + ((assocadj > 0) << 1), 0,
+				 EIP197_TOKEN_INS_ORIGIN_TOKEN |
+				 EIP197_TOKEN_INS_TYPE_HASH);
 
 		if (likely(assocadj)) {
 			*aadlen = cpu_to_le32((assocadj >> 8) |
@@ -227,111 +235,91 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 		}
 
 		/* Process AAD data */
-		aadref = atoken;
-		atoken->opcode = EIP197_TOKEN_OPCODE_DIRECTION;
-		atoken->packet_length = assocadj;
-		atoken->stat = 0;
-		atoken->instructions = EIP197_TOKEN_INS_TYPE_HASH;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_DIRECTION,
+				 assocadj, 0, EIP197_TOKEN_INS_TYPE_HASH);
 		atoken++;
 
 		/* For CCM only, align AAD data towards hash engine */
-		atoken->opcode = EIP197_TOKEN_OPCODE_INSERT;
 		aadalign = (assocadj + 2) & 15;
-		atoken->packet_length = assocadj && aadalign ?
-						16 - aadalign :
-						0;
 		if (likely(cryptlen)) {
-			atoken->stat = 0;
-			atoken->instructions = EIP197_TOKEN_INS_TYPE_HASH;
+			stat = 0;
+			ins = EIP197_TOKEN_INS_TYPE_HASH;
 		} else {
-			atoken->stat = EIP197_TOKEN_STAT_LAST_HASH;
-			atoken->instructions = EIP197_TOKEN_INS_LAST |
-					       EIP197_TOKEN_INS_TYPE_HASH;
+			stat = EIP197_TOKEN_STAT_LAST_HASH;
+			ins = EIP197_TOKEN_INS_LAST |
+			      EIP197_TOKEN_INS_TYPE_HASH;
 		}
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_INSERT,
+				 assocadj && aadalign ? 16 - aadalign : 0,
+				 stat, ins);
 	} else {
 		safexcel_aead_iv(ctx, iv, cdesc);
 
 		/* Process AAD data */
-		aadref = atoken;
-		atoken->opcode = EIP197_TOKEN_OPCODE_DIRECTION;
-		atoken->packet_length = assocadj;
-		atoken->stat = EIP197_TOKEN_STAT_LAST_HASH;
-		atoken->instructions = EIP197_TOKEN_INS_LAST |
-				       EIP197_TOKEN_INS_TYPE_HASH;
+		stat = have_data ? 0 : EIP197_TOKEN_STAT_LAST_HASH;
+		ins = EIP197_TOKEN_INS_TYPE_HASH;
+		/* With GMAC the payload is hashed as well */
+		if (!have_data || ctx->aead != EIP197_AEAD_TYPE_IPSEC_ESP_GMAC)
+			ins |= EIP197_TOKEN_INS_LAST;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_DIRECTION,
+				 assocadj, stat, ins);
 	}
 	atoken++;
 
 	if (ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP) {
 		/* For ESP mode (and not GMAC), skip over the IV */
-		atoken->opcode = EIP197_TOKEN_OPCODE_DIRECTION;
-		atoken->packet_length = EIP197_AEAD_IPSEC_IV_SIZE;
-		atoken->stat = 0;
-		atoken->instructions = 0;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_DIRECTION,
+				 EIP197_AEAD_IPSEC_IV_SIZE, 0, 0);
 		atoken++;
 		atoksize++;
 	} else if (unlikely(ctx->alg == SAFEXCEL_CHACHA20 &&
 			    direction == SAFEXCEL_DECRYPT)) {
 		/* Poly-chacha decryption needs a dummy NOP here ... */
-		atoken->opcode = EIP197_TOKEN_OPCODE_INSERT;
-		atoken->packet_length = 16; /* According to Op Manual */
-		atoken->stat = 0;
-		atoken->instructions = 0;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_INSERT,
+				 16, /* According to Op Manual */
+				 0, 0);
 		atoken++;
 		atoksize++;
 	}
 
 	if  (ctx->xcm) {
 		/* For GCM and CCM, obtain enc(Y0) */
-		atoken->opcode = EIP197_TOKEN_OPCODE_INSERT_REMRES;
-		atoken->packet_length = 0;
-		atoken->stat = 0;
-		atoken->instructions = AES_BLOCK_SIZE;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_INSERT_REMRES,
+				 0, 0, AES_BLOCK_SIZE);
 		atoken++;
 
-		atoken->opcode = EIP197_TOKEN_OPCODE_INSERT;
-		atoken->packet_length = AES_BLOCK_SIZE;
-		atoken->stat = 0;
-		atoken->instructions = EIP197_TOKEN_INS_TYPE_OUTPUT |
-				       EIP197_TOKEN_INS_TYPE_CRYPTO;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_INSERT,
+				 AES_BLOCK_SIZE, 0,
+				 EIP197_TOKEN_INS_TYPE_OUTPUT |
+				 EIP197_TOKEN_INS_TYPE_CRYPTO);
 		atoken++;
 		atoksize += 2;
 	}
 
-	if (likely(cryptlen || ctx->alg == SAFEXCEL_CHACHA20)) {
-		/* Fixup stat field for AAD direction instruction */
-		aadref->stat = 0;
-
+	if (likely(have_data)) {
 		/* Process crypto data */
-		atoken->opcode = EIP197_TOKEN_OPCODE_DIRECTION;
-		atoken->packet_length = cryptlen;
+		ins = EIP197_TOKEN_INS_LAST | EIP197_TOKEN_INS_TYPE_HASH |
+		      EIP197_TOKEN_INS_TYPE_OUTPUT;
+		/* Do not send to crypt engine in case of GMAC */
+		if (likely(ctx->aead != EIP197_AEAD_TYPE_IPSEC_ESP_GMAC))
+			ins |= EIP197_TOKEN_INS_TYPE_CRYPTO;
 
-		if (unlikely(ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP_GMAC)) {
-			/* Fixup instruction field for AAD dir instruction */
-			aadref->instructions = EIP197_TOKEN_INS_TYPE_HASH;
-
-			/* Do not send to crypt engine in case of GMAC */
-			atoken->instructions = EIP197_TOKEN_INS_LAST |
-					       EIP197_TOKEN_INS_TYPE_HASH |
-					       EIP197_TOKEN_INS_TYPE_OUTPUT;
-		} else {
-			atoken->instructions = EIP197_TOKEN_INS_LAST |
-					       EIP197_TOKEN_INS_TYPE_CRYPTO |
-					       EIP197_TOKEN_INS_TYPE_HASH |
-					       EIP197_TOKEN_INS_TYPE_OUTPUT;
-		}
-
-		cryptlen &= 15;
-		if (unlikely(ctx->xcm == EIP197_XCM_MODE_CCM && cryptlen)) {
-			atoken->stat = 0;
-			/* For CCM only, pad crypto data to the hash engine */
+		if (unlikely(ctx->xcm == EIP197_XCM_MODE_CCM &&
+			     (cryptlen & 15))) {
+			eip197_set_token(atoken, EIP197_TOKEN_OPCODE_DIRECTION,
+					 cryptlen, 0, ins);
 			atoken++;
 			atoksize++;
-			atoken->opcode = EIP197_TOKEN_OPCODE_INSERT;
-			atoken->packet_length = 16 - cryptlen;
-			atoken->stat = EIP197_TOKEN_STAT_LAST_HASH;
-			atoken->instructions = EIP197_TOKEN_INS_TYPE_HASH;
+
+			/* For CCM only, pad crypto data to the hash engine */
+			eip197_set_token(atoken, EIP197_TOKEN_OPCODE_INSERT,
+					 16 - (cryptlen & 15),
+					 EIP197_TOKEN_STAT_LAST_HASH,
+					 EIP197_TOKEN_INS_TYPE_HASH);
 		} else {
-			atoken->stat = EIP197_TOKEN_STAT_LAST_HASH;
+			eip197_set_token(atoken, EIP197_TOKEN_OPCODE_DIRECTION,
+					 cryptlen, EIP197_TOKEN_STAT_LAST_HASH,
+					 ins);
 		}
 		atoken++;
 		atoksize++;
@@ -339,33 +327,32 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 
 	if (direction == SAFEXCEL_ENCRYPT) {
 		/* Append ICV */
-		atoken->opcode = EIP197_TOKEN_OPCODE_INSERT;
-		atoken->packet_length = digestsize;
-		atoken->stat = EIP197_TOKEN_STAT_LAST_HASH |
-			       EIP197_TOKEN_STAT_LAST_PACKET;
-		atoken->instructions = EIP197_TOKEN_INS_TYPE_OUTPUT |
-				       EIP197_TOKEN_INS_INSERT_HASH_DIGEST;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_INSERT,
+				 digestsize,
+				 EIP197_TOKEN_STAT_LAST_HASH |
+				 EIP197_TOKEN_STAT_LAST_PACKET,
+				 EIP197_TOKEN_INS_TYPE_OUTPUT |
+				 EIP197_TOKEN_INS_INSERT_HASH_DIGEST);
 	} else {
 		/* Extract ICV */
-		atoken->opcode = EIP197_TOKEN_OPCODE_RETRIEVE;
-		atoken->packet_length = digestsize;
-		atoken->stat = EIP197_TOKEN_STAT_LAST_HASH |
-			       EIP197_TOKEN_STAT_LAST_PACKET;
-		atoken->instructions = EIP197_TOKEN_INS_INSERT_HASH_DIGEST;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_RETRIEVE,
+				 digestsize,
+				 EIP197_TOKEN_STAT_LAST_HASH |
+				 EIP197_TOKEN_STAT_LAST_PACKET,
+				 EIP197_TOKEN_INS_INSERT_HASH_DIGEST);
 		atoken++;
 		atoksize++;
 
 		/* Verify ICV */
-		atoken->opcode = EIP197_TOKEN_OPCODE_VERIFY;
-		atoken->packet_length = digestsize |
-					EIP197_TOKEN_HASH_RESULT_VERIFY;
-		atoken->stat = EIP197_TOKEN_STAT_LAST_HASH |
-			       EIP197_TOKEN_STAT_LAST_PACKET;
-		atoken->instructions = EIP197_TOKEN_INS_TYPE_OUTPUT;
+		eip197_set_token(atoken, EIP197_TOKEN_OPCODE_VERIFY,
+				 digestsize | EIP197_TOKEN_HASH_RESULT_VERIFY,
+				 EIP197_TOKEN_STAT_LAST_HASH |
+				 EIP197_TOKEN_STAT_LAST_PACKET,
+				 EIP197_TOKEN_INS_TYPE_OUTPUT);
 	}
 
 	/* Fixup length of the token in the command descriptor */
-	cdesc->additional_cdata_size = atoksize;
+	le32p_replace_bits(&cdesc->ctrl, atoksize, EIP197_CD_ADD_CDATA_SIZE);
 }
 
 static int safexcel_skcipher_aes_setkey(struct crypto_skcipher *ctfm,
@@ -509,21 +496,22 @@ static int safexcel_context_control(struct safexcel_cipher_ctx *ctx,
 {
 	struct safexcel_crypto_priv *priv = ctx->base.priv;
 	int ctrl_size = ctx->key_len / sizeof(u32);
+	u32 control0;
 
-	cdesc->control_data.control1 = ctx->mode;
+	cdesc->control_data.control1 = cpu_to_le32(ctx->mode);
 
 	if (ctx->aead) {
 		/* Take in account the ipad+opad digests */
 		if (ctx->xcm) {
 			ctrl_size += ctx->state_sz / sizeof(u32);
-			cdesc->control_data.control0 =
+			control0 =
 				CONTEXT_CONTROL_KEY_EN |
 				CONTEXT_CONTROL_DIGEST_XCM |
 				ctx->hash_alg |
 				CONTEXT_CONTROL_SIZE(ctrl_size);
 		} else if (ctx->alg == SAFEXCEL_CHACHA20) {
 			/* Chacha20-Poly1305 */
-			cdesc->control_data.control0 =
+			control0 =
 				CONTEXT_CONTROL_KEY_EN |
 				CONTEXT_CONTROL_CRYPTO_ALG_CHACHA20 |
 				(sreq->direction == SAFEXCEL_ENCRYPT ?
@@ -531,10 +519,10 @@ static int safexcel_context_control(struct safexcel_cipher_ctx *ctx,
 					CONTEXT_CONTROL_TYPE_HASH_DECRYPT_IN) |
 				ctx->hash_alg |
 				CONTEXT_CONTROL_SIZE(ctrl_size);
-			return 0;
+			goto out;
 		} else {
 			ctrl_size += ctx->state_sz / sizeof(u32) * 2;
-			cdesc->control_data.control0 =
+			control0 =
 				CONTEXT_CONTROL_KEY_EN |
 				CONTEXT_CONTROL_DIGEST_HMAC |
 				ctx->hash_alg |
@@ -544,48 +532,48 @@ static int safexcel_context_control(struct safexcel_cipher_ctx *ctx,
 		if (sreq->direction == SAFEXCEL_ENCRYPT &&
 		    (ctx->xcm == EIP197_XCM_MODE_CCM ||
 		     ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP_GMAC))
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_TYPE_HASH_ENCRYPT_OUT;
 		else if (sreq->direction == SAFEXCEL_ENCRYPT)
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_TYPE_ENCRYPT_HASH_OUT;
 		else if (ctx->xcm == EIP197_XCM_MODE_CCM)
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_TYPE_DECRYPT_HASH_IN;
 		else
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_TYPE_HASH_DECRYPT_IN;
 	} else {
 		if (sreq->direction == SAFEXCEL_ENCRYPT)
-			cdesc->control_data.control0 =
+			control0 =
 				CONTEXT_CONTROL_TYPE_CRYPTO_OUT |
 				CONTEXT_CONTROL_KEY_EN |
 				CONTEXT_CONTROL_SIZE(ctrl_size);
 		else
-			cdesc->control_data.control0 =
+			control0 =
 				CONTEXT_CONTROL_TYPE_CRYPTO_IN |
 				CONTEXT_CONTROL_KEY_EN |
 				CONTEXT_CONTROL_SIZE(ctrl_size);
 	}
 
 	if (ctx->alg == SAFEXCEL_DES) {
-		cdesc->control_data.control0 |=
+		control0 |=
 			CONTEXT_CONTROL_CRYPTO_ALG_DES;
 	} else if (ctx->alg == SAFEXCEL_3DES) {
-		cdesc->control_data.control0 |=
+		control0 |=
 			CONTEXT_CONTROL_CRYPTO_ALG_3DES;
 	} else if (ctx->alg == SAFEXCEL_AES) {
 		switch (ctx->key_len >> ctx->xts) {
 		case AES_KEYSIZE_128:
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_CRYPTO_ALG_AES128;
 			break;
 		case AES_KEYSIZE_192:
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_CRYPTO_ALG_AES192;
 			break;
 		case AES_KEYSIZE_256:
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_CRYPTO_ALG_AES256;
 			break;
 		default:
@@ -594,12 +582,15 @@ static int safexcel_context_control(struct safexcel_cipher_ctx *ctx,
 			return -EINVAL;
 		}
 	} else if (ctx->alg == SAFEXCEL_CHACHA20) {
-		cdesc->control_data.control0 |=
+		control0 |=
 			CONTEXT_CONTROL_CRYPTO_ALG_CHACHA20;
 	} else if (ctx->alg == SAFEXCEL_SM4) {
-		cdesc->control_data.control0 |=
+		control0 |=
 			CONTEXT_CONTROL_CRYPTO_ALG_SM4;
 	}
+
+out:
+	cdesc->control_data.control0 = cpu_to_le32(control0);
 
 	return 0;
 }

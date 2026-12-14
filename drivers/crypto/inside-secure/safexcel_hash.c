@@ -78,29 +78,26 @@ static void safexcel_hash_token(struct safexcel_command_desc *cdesc,
 {
 	struct safexcel_token *token =
 		(struct safexcel_token *)cdesc->control_data.token;
+	u32 pad = input_length & 15;
 
-	token[0].opcode = EIP197_TOKEN_OPCODE_DIRECTION;
-	token[0].packet_length = input_length;
-	token[0].instructions = EIP197_TOKEN_INS_TYPE_HASH;
-
-	input_length &= 15;
-	if (unlikely(cbcmac && input_length)) {
-		token[0].stat =  0;
-		token[1].opcode = EIP197_TOKEN_OPCODE_INSERT;
-		token[1].packet_length = 16 - input_length;
-		token[1].stat = EIP197_TOKEN_STAT_LAST_HASH;
-		token[1].instructions = EIP197_TOKEN_INS_TYPE_HASH;
+	if (unlikely(cbcmac && pad)) {
+		eip197_set_token(&token[0], EIP197_TOKEN_OPCODE_DIRECTION,
+				 input_length, 0, EIP197_TOKEN_INS_TYPE_HASH);
+		eip197_set_token(&token[1], EIP197_TOKEN_OPCODE_INSERT,
+				 16 - pad, EIP197_TOKEN_STAT_LAST_HASH,
+				 EIP197_TOKEN_INS_TYPE_HASH);
 	} else {
-		token[0].stat = EIP197_TOKEN_STAT_LAST_HASH;
+		eip197_set_token(&token[0], EIP197_TOKEN_OPCODE_DIRECTION,
+				 input_length, EIP197_TOKEN_STAT_LAST_HASH,
+				 EIP197_TOKEN_INS_TYPE_HASH);
 		eip197_noop_token(&token[1]);
 	}
 
-	token[2].opcode = EIP197_TOKEN_OPCODE_INSERT;
-	token[2].stat = EIP197_TOKEN_STAT_LAST_HASH |
-			EIP197_TOKEN_STAT_LAST_PACKET;
-	token[2].packet_length = result_length;
-	token[2].instructions = EIP197_TOKEN_INS_TYPE_OUTPUT |
-				EIP197_TOKEN_INS_INSERT_HASH_DIGEST;
+	eip197_set_token(&token[2], EIP197_TOKEN_OPCODE_INSERT, result_length,
+			 EIP197_TOKEN_STAT_LAST_HASH |
+			 EIP197_TOKEN_STAT_LAST_PACKET,
+			 EIP197_TOKEN_INS_TYPE_OUTPUT |
+			 EIP197_TOKEN_INS_INSERT_HASH_DIGEST);
 
 	eip197_noop_token(&token[3]);
 }
@@ -110,10 +107,9 @@ static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
 				     struct safexcel_command_desc *cdesc)
 {
 	struct safexcel_crypto_priv *priv = ctx->base.priv;
+	u32 control0 = ctx->alg;
+	u32 control1 = 0;
 	u64 count = 0;
-
-	cdesc->control_data.control0 = ctx->alg;
-	cdesc->control_data.control1 = 0;
 
 	/*
 	 * Copy the input digest if needed, and setup the context
@@ -127,35 +123,35 @@ static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
 			memcpy(ctx->base.ctxr->data, req->state, req->state_sz);
 
 		if (!req->finish && req->xcbcmac)
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_DIGEST_XCM |
 				CONTEXT_CONTROL_TYPE_HASH_OUT  |
 				CONTEXT_CONTROL_NO_FINISH_HASH |
 				CONTEXT_CONTROL_SIZE(req->state_sz /
 						     sizeof(u32));
 		else
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_DIGEST_XCM |
 				CONTEXT_CONTROL_TYPE_HASH_OUT  |
 				CONTEXT_CONTROL_SIZE(req->state_sz /
 						     sizeof(u32));
-		return;
+		goto out;
 	} else if (!req->processed) {
 		/* First - and possibly only - block of basic hash only */
 		if (req->finish)
-			cdesc->control_data.control0 |= req->digest |
+			control0 |= req->digest |
 				CONTEXT_CONTROL_TYPE_HASH_OUT |
 				CONTEXT_CONTROL_RESTART_HASH  |
 				/* ensure its not 0! */
 				CONTEXT_CONTROL_SIZE(1);
 		else
-			cdesc->control_data.control0 |= req->digest |
+			control0 |= req->digest |
 				CONTEXT_CONTROL_TYPE_HASH_OUT  |
 				CONTEXT_CONTROL_RESTART_HASH   |
 				CONTEXT_CONTROL_NO_FINISH_HASH |
 				/* ensure its not 0! */
 				CONTEXT_CONTROL_SIZE(1);
-		return;
+		goto out;
 	}
 
 	/* Hash continuation or HMAC, setup (inner) digest from state */
@@ -175,7 +171,7 @@ static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
 			if (unlikely(count & 0xffffffff00000000ULL)) {
 				dev_warn(priv->dev,
 					 "Input data is too big\n");
-				return;
+				goto out;
 			}
 		}
 
@@ -185,15 +181,15 @@ static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
 		    /* PE HW < 4.4 cannot do HMAC continue, fake using hash */
 		    (req->processed != req->block_sz)) {
 			/* Basic hash continue operation, need digest + cnt */
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_SIZE((req->state_sz >> 2) + 1) |
 				CONTEXT_CONTROL_TYPE_HASH_OUT |
 				CONTEXT_CONTROL_DIGEST_PRECOMPUTED;
 			/* For zero-len HMAC, don't finalize, already padded! */
 			if (req->hmac_zlen)
-				cdesc->control_data.control0 |=
+				control0 |=
 					CONTEXT_CONTROL_NO_FINISH_HASH;
-			cdesc->control_data.control1 |=
+			control1 |=
 				CONTEXT_CONTROL_DIGEST_CNT;
 			ctx->base.ctxr->data[req->state_sz >> 2] =
 				cpu_to_le32(count);
@@ -207,18 +203,22 @@ static void safexcel_context_control(struct safexcel_ahash_ctx *ctx,
 			       &ctx->base.opad, req->state_sz);
 
 			/* Single pass HMAC - no digest count */
-			cdesc->control_data.control0 |=
+			control0 |=
 				CONTEXT_CONTROL_SIZE(req->state_sz >> 1) |
 				CONTEXT_CONTROL_TYPE_HASH_OUT |
 				CONTEXT_CONTROL_DIGEST_HMAC;
 		}
 	} else { /* Hash continuation, do not finish yet */
-		cdesc->control_data.control0 |=
+		control0 |=
 			CONTEXT_CONTROL_SIZE(req->state_sz >> 2) |
 			CONTEXT_CONTROL_DIGEST_PRECOMPUTED |
 			CONTEXT_CONTROL_TYPE_HASH_OUT |
 			CONTEXT_CONTROL_NO_FINISH_HASH;
 	}
+
+out:
+	cdesc->control_data.control0 = cpu_to_le32(control0);
+	cdesc->control_data.control1 = cpu_to_le32(control1);
 }
 
 static int safexcel_ahash_enqueue(struct ahash_request *areq);

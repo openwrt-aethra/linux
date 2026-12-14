@@ -48,8 +48,8 @@ int safexcel_init_ring_descriptors(struct safexcel_crypto_priv *priv,
 	cdesc = cdr->base;
 	atok = cdr->shbase_dma;
 	for (i = 0; i < EIP197_DEFAULT_RING_SIZE; i++) {
-		cdesc->atok_lo = lower_32_bits(atok);
-		cdesc->atok_hi = upper_32_bits(atok);
+		cdesc->atok_lo = cpu_to_le32(lower_32_bits(atok));
+		cdesc->atok_hi = cpu_to_le32(upper_32_bits(atok));
 		cdesc = (void *)cdesc + cdr->offset;
 		atok += cdr->shoffset;
 	}
@@ -191,31 +191,35 @@ struct safexcel_command_desc *safexcel_add_cdesc(struct safexcel_crypto_priv *pr
 	if (IS_ERR(cdesc))
 		return cdesc;
 
-	cdesc->particle_size = data_len;
-	cdesc->rsvd0 = 0;
-	cdesc->last_seg = last;
-	cdesc->first_seg = first;
-	cdesc->additional_cdata_size = 0;
-	cdesc->rsvd1 = 0;
-	cdesc->data_lo = lower_32_bits(data);
-	cdesc->data_hi = upper_32_bits(data);
+	cdesc->ctrl = le32_encode_bits(data_len, EIP197_DESC_PARTICLE_SIZE) |
+		      le32_encode_bits(last, EIP197_DESC_LAST_SEG) |
+		      le32_encode_bits(first, EIP197_DESC_FIRST_SEG);
+	cdesc->rsvd = 0;
+	cdesc->data_lo = cpu_to_le32(lower_32_bits(data));
+	cdesc->data_hi = cpu_to_le32(upper_32_bits(data));
 
 	if (first) {
+		struct safexcel_control_data_desc *ctrl = &cdesc->control_data;
+		u32 options = EIP197_OPTION_MAGIC_VALUE |
+			      EIP197_OPTION_64BIT_CTX |
+			      EIP197_OPTION_CTX_CTRL_IN_CMD |
+			      EIP197_OPTION_RC_AUTO;
+
 		/*
 		 * Note that the length here MUST be >0 or else the EIP(1)97
 		 * may hang. Newer EIP197 firmware actually incorporates this
 		 * fix already, but that doesn't help the EIP97 and we may
 		 * also be running older firmware.
 		 */
-		cdesc->control_data.packet_length = full_data_len ?: 1;
-		cdesc->control_data.options = EIP197_OPTION_MAGIC_VALUE |
-					      EIP197_OPTION_64BIT_CTX |
-					      EIP197_OPTION_CTX_CTRL_IN_CMD |
-					      EIP197_OPTION_RC_AUTO;
-		cdesc->control_data.type = EIP197_TYPE_BCLA;
-		cdesc->control_data.context_lo = lower_32_bits(context) |
-						 EIP197_CONTEXT_SMALL;
-		cdesc->control_data.context_hi = upper_32_bits(context);
+		ctrl->header = le32_encode_bits(full_data_len ?: 1,
+						EIP197_CONTROL_PACKET_LENGTH) |
+			       le32_encode_bits(options,
+						EIP197_CONTROL_OPTIONS) |
+			       le32_encode_bits(EIP197_TYPE_BCLA,
+						EIP197_CONTROL_TYPE);
+		ctrl->context_lo = cpu_to_le32(lower_32_bits(context) |
+					       EIP197_CONTEXT_SMALL);
+		ctrl->context_hi = cpu_to_le32(upper_32_bits(context));
 	}
 
 	return cdesc;
@@ -234,21 +238,20 @@ struct safexcel_result_desc *safexcel_add_rdesc(struct safexcel_crypto_priv *pri
 	if (IS_ERR(rdesc))
 		return rdesc;
 
-	rdesc->particle_size = len;
-	rdesc->rsvd0 = 0;
-	rdesc->descriptor_overflow = 1; /* assume error */
-	rdesc->buffer_overflow = 1;     /* assume error */
-	rdesc->last_seg = last;
-	rdesc->first_seg = first;
-	rdesc->result_size = EIP197_RD64_RESULT_SIZE;
-	rdesc->rsvd1 = 0;
-	rdesc->data_lo = lower_32_bits(data);
-	rdesc->data_hi = upper_32_bits(data);
+	/* Assume overflow errors - HW will clear if not the case */
+	rdesc->ctrl = le32_encode_bits(len, EIP197_DESC_PARTICLE_SIZE) |
+		      cpu_to_le32(EIP197_RD_DESC_OVERFLOW |
+				  EIP197_RD_BUF_OVERFLOW) |
+		      le32_encode_bits(last, EIP197_DESC_LAST_SEG) |
+		      le32_encode_bits(first, EIP197_DESC_FIRST_SEG) |
+		      le32_encode_bits(EIP197_RD64_RESULT_SIZE,
+				       EIP197_RD_RESULT_SIZE);
+	rdesc->rsvd = 0;
+	rdesc->data_lo = cpu_to_le32(lower_32_bits(data));
+	rdesc->data_hi = cpu_to_le32(upper_32_bits(data));
 
-	/* Clear length in result token */
-	rtoken->packet_length = 0;
-	/* Assume errors - HW will clear if not the case */
-	rtoken->error_code = 0x7fff;
+	/* Clear length and assume errors - HW will clear if not the case */
+	rtoken->status = cpu_to_le32(EIP197_RESULT_ERROR_CODE);
 
 	return rdesc;
 }

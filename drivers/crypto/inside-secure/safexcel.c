@@ -900,35 +900,38 @@ inline int safexcel_rdesc_check_errors(struct safexcel_crypto_priv *priv,
 {
 	struct safexcel_result_desc *rdesc = rdp;
 	struct result_data_desc *result_data = rdp + priv->config.res_offset;
+	u32 ctrl = le32_to_cpu(rdesc->ctrl);
+	u32 error_code;
 
-	if (likely((!rdesc->last_seg) || /* Rest only valid if last seg! */
-		   ((!rdesc->descriptor_overflow) &&
-		    (!rdesc->buffer_overflow) &&
-		    (!result_data->error_code))))
+	if (!(ctrl & EIP197_DESC_LAST_SEG)) /* Rest only valid if last seg! */
 		return 0;
 
-	if (rdesc->descriptor_overflow)
+	error_code = le32_get_bits(result_data->status,
+				   EIP197_RESULT_ERROR_CODE);
+
+	if (likely(!(ctrl & (EIP197_RD_DESC_OVERFLOW |
+			     EIP197_RD_BUF_OVERFLOW)) && !error_code))
+		return 0;
+
+	if (ctrl & EIP197_RD_DESC_OVERFLOW)
 		dev_err(priv->dev, "Descriptor overflow detected");
 
-	if (rdesc->buffer_overflow)
+	if (ctrl & EIP197_RD_BUF_OVERFLOW)
 		dev_err(priv->dev, "Buffer overflow detected");
 
-	if (result_data->error_code & 0x4066) {
+	if (error_code & 0x4066) {
 		/* Fatal error (bits 1,2,5,6 & 14) */
-		dev_err(priv->dev,
-			"result descriptor error (%x)",
-			result_data->error_code);
+		dev_err(priv->dev, "result descriptor error (%x)", error_code);
 
 		return -EIO;
-	} else if (result_data->error_code &
-		   (BIT(7) | BIT(4) | BIT(3) | BIT(0))) {
+	} else if (error_code & (BIT(7) | BIT(4) | BIT(3) | BIT(0))) {
 		/*
 		 * Give priority over authentication fails:
 		 * Blocksize, length & overflow errors,
 		 * something wrong with the input!
 		 */
 		return -EINVAL;
-	} else if (result_data->error_code & BIT(9)) {
+	} else if (error_code & BIT(9)) {
 		/* Authentication failed */
 		return -EBADMSG;
 	}
@@ -967,7 +970,7 @@ void safexcel_complete(struct safexcel_crypto_priv *priv, int ring)
 				"Could not retrieve the command descriptor\n");
 			return;
 		}
-	} while (!cdesc->last_seg);
+	} while (!(cdesc->ctrl & cpu_to_le32(EIP197_DESC_LAST_SEG)));
 }
 
 int safexcel_invalidate_cache(struct crypto_async_request *async,
@@ -985,10 +988,13 @@ int safexcel_invalidate_cache(struct crypto_async_request *async,
 	if (IS_ERR(cdesc))
 		return PTR_ERR(cdesc);
 
-	cdesc->control_data.type = EIP197_TYPE_EXTENDED;
-	cdesc->control_data.options = 0;
-	cdesc->control_data.context_lo &= ~EIP197_CONTEXT_SIZE_MASK;
-	cdesc->control_data.control0 = CONTEXT_CONTROL_INV_TR;
+	le32p_replace_bits(&cdesc->control_data.header, EIP197_TYPE_EXTENDED,
+			   EIP197_CONTROL_TYPE);
+	le32p_replace_bits(&cdesc->control_data.header, 0,
+			   EIP197_CONTROL_OPTIONS);
+	cdesc->control_data.context_lo &=
+		~cpu_to_le32(EIP197_CONTEXT_SIZE_MASK);
+	cdesc->control_data.control0 = cpu_to_le32(CONTEXT_CONTROL_INV_TR);
 
 	/* Prepare result descriptor */
 	rdesc = safexcel_add_rdesc(priv, ring, true, true, 0, 0);
