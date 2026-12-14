@@ -336,6 +336,14 @@ static int gswip_pce_table_entry_write(struct gswip_priv *priv,
 	return err;
 }
 
+/* The entries 1 to max_ports of the VLAN tables belong to the standalone ports,
+ * see gswip_add_single_port_br().
+ */
+static unsigned int gswip_first_bridge_vlan(struct gswip_priv *priv)
+{
+	return priv->hw_info->max_ports + 1;
+}
+
 /* Add the LAN port into a bridge with the CPU port by
  * default. This prevents automatic forwarding of
  * packages between the LAN ports when no explicit
@@ -541,7 +549,7 @@ static void gswip_port_commit_pvid(struct gswip_priv *priv, int port)
 		 * VID-0 tagged ingress traffic.
 		 */
 		idx = 0;
-		for (int i = priv->hw_info->max_ports;
+		for (int i = gswip_first_bridge_vlan(priv);
 		     i < ARRAY_SIZE(priv->vlans); i++) {
 			if (priv->vlans[i].bridge == br &&
 			    priv->vlans[i].vid == pvid) {
@@ -777,13 +785,13 @@ static int gswip_vlan_active_create(struct gswip_priv *priv,
 				    int fid, u16 vid)
 {
 	struct gswip_pce_table_entry vlan_active = {0,};
-	unsigned int max_ports = priv->hw_info->max_ports;
+	unsigned int first = gswip_first_bridge_vlan(priv);
 	int idx = -1;
 	int err;
 	int i;
 
 	/* Look for a free slot */
-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
+	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
 		if (!priv->vlans[i].bridge) {
 			idx = i;
 			break;
@@ -836,14 +844,14 @@ static int gswip_vlan_add(struct gswip_priv *priv, struct net_device *bridge,
 			  bool vlan_aware)
 {
 	struct gswip_pce_table_entry vlan_mapping = {0,};
-	unsigned int max_ports = priv->hw_info->max_ports;
+	unsigned int first = gswip_first_bridge_vlan(priv);
 	unsigned int cpu_ports = dsa_cpu_ports(priv->ds);
 	bool active_vlan_created = false;
 	int fid = -1, idx = -1;
 	int i, err;
 
 	/* Check if there is already a page for this bridge */
-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
+	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
 		if (priv->vlans[i].bridge == bridge) {
 			if (vlan_aware) {
 				if (fid != -1 && fid != priv->vlans[i].fid)
@@ -910,13 +918,13 @@ static int gswip_vlan_remove(struct gswip_priv *priv,
 			     u16 vid)
 {
 	struct gswip_pce_table_entry vlan_mapping = {0,};
-	unsigned int max_ports = priv->hw_info->max_ports;
+	unsigned int first = gswip_first_bridge_vlan(priv);
 	int idx = -1;
 	int i;
 	int err;
 
 	/* Check if there is already a page for this bridge */
-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
+	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
 		if (priv->vlans[i].bridge == bridge &&
 		    priv->vlans[i].vid == vid) {
 			idx = i;
@@ -1001,8 +1009,8 @@ static int gswip_port_vlan_prepare(struct dsa_switch *ds, int port,
 {
 	struct net_device *bridge = dsa_port_bridge_dev_get(dsa_to_port(ds, port));
 	struct gswip_priv *priv = ds->priv;
-	unsigned int max_ports = priv->hw_info->max_ports;
-	int pos = max_ports;
+	unsigned int first = gswip_first_bridge_vlan(priv);
+	int pos = first;
 	int i, idx = -1;
 
 	/* We only support VLAN filtering on bridges */
@@ -1010,7 +1018,7 @@ static int gswip_port_vlan_prepare(struct dsa_switch *ds, int port,
 		return -EOPNOTSUPP;
 
 	/* Check if there is already a page for this VLAN */
-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
+	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
 		if (priv->vlans[i].bridge == bridge &&
 		    priv->vlans[i].vid == vlan->vid) {
 			idx = i;
@@ -1166,12 +1174,12 @@ static int gswip_port_fdb(struct dsa_switch *ds, int port,
 {
 	struct gswip_priv *priv = ds->priv;
 	struct gswip_pce_table_entry mac_bridge = {0,};
-	unsigned int max_ports = priv->hw_info->max_ports;
+	unsigned int first = gswip_first_bridge_vlan(priv);
 	int fid = -1;
 	int i;
 	int err;
 
-	for (i = max_ports; i < ARRAY_SIZE(priv->vlans); i++) {
+	for (i = first; i < ARRAY_SIZE(priv->vlans); i++) {
 		if (priv->vlans[i].bridge == bridge) {
 			fid = priv->vlans[i].fid;
 			break;
