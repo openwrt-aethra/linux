@@ -1967,6 +1967,17 @@ config IMGPDC_WDT
 	  To compile this driver as a loadable module, choose M here.
 	  The module will be called imgpdc_wdt.
 
+config GRX500_WDT
+	bool "Intel GRX500 SoC watchdog"
+	depends on MIPS_GIC && (MACH_INTEL_GRX500 || COMPILE_TEST)
+	depends on OF
+	select MFD_SYSCON
+	select WATCHDOG_CORE
+	help
+	  Hardware driver for the watchdog of the Intel GRX500 SoC, which is
+	  the one in the MIPS GIC. The boot loader of some boards starts it,
+	  so it has to be serviced on these.
+
 config LANTIQ_WDT
 	tristate "Lantiq SoC watchdog"
 	depends on LANTIQ

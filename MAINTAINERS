@@ -12556,11 +12556,13 @@ L:	linux-mips@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/clock/intel,grx500-cgu.yaml
 F:	Documentation/devicetree/bindings/mips/intel,grx500.yaml
+F:	Documentation/devicetree/bindings/watchdog/intel,grx500-wdt.yaml
 F:	arch/mips/boot/dts/intel/
 F:	arch/mips/configs/grx500_defconfig
 F:	arch/mips/generic/*-grx500.c
 F:	arch/mips/include/asm/mach-grx500/
 F:	drivers/clk/clk-grx500.c
+F:	drivers/watchdog/grx500_wdt.c
 F:	include/dt-bindings/clock/intel,grx500-cgu.h
 
 INTEL GPIO DRIVERS
