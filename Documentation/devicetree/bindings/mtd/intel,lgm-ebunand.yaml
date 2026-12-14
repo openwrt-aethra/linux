@@ -48,9 +48,6 @@ patternProperties:
         minimum: 0
         maximum: 1
 
-      nand-ecc-algo:
-        const: hw
-
     unevaluatedProperties: false
 
 required:
