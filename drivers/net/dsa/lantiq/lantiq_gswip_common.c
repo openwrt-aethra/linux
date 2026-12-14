@@ -378,7 +378,7 @@ static int gswip_pce_table_entry_write(struct gswip_priv *priv,
  */
 static unsigned int gswip_first_bridge_vlan(struct gswip_priv *priv)
 {
-	return priv->hw_info->max_ports + 1;
+	return priv->hw_info->max_ports + 1 + priv->hw_info->reserved_vlans;
 }
 
 /* Add the LAN port into a bridge with the CPU port by
@@ -659,6 +659,9 @@ static int gswip_port_vlan_filtering(struct dsa_switch *ds, int port,
 	}
 
 	gswip_port_commit_pvid(priv, port);
+
+	if (priv->hw_info->port_vlan_filtering)
+		priv->hw_info->port_vlan_filtering(ds, port, vlan_filtering);
 
 	return 0;
 }

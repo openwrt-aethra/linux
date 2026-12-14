@@ -286,6 +286,10 @@ struct gswip_hw_info {
 	const struct gswip_pce_microcode (*pce_microcode)[];
 	size_t pce_microcode_size;
 	enum dsa_tag_protocol tag_protocol;
+	/* Entries of the active VLAN table after those of the ports which are
+	 * not available for bridges
+	 */
+	unsigned int reserved_vlans;
 
 	int (*setup)(struct dsa_switch *ds);
 	void (*phylink_get_caps)(struct dsa_switch *ds, int port,
@@ -295,6 +299,8 @@ struct gswip_hw_info {
 	int (*port_setup)(struct dsa_switch *ds, int port);
 	int (*port_setup_tc)(struct dsa_switch *ds, int port,
 			     enum tc_setup_type type, void *type_data);
+	void (*port_vlan_filtering)(struct dsa_switch *ds, int port,
+				    bool vlan_filtering);
 };
 
 struct gswip_gphy_fw {

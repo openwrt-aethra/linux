@@ -11,6 +11,12 @@ struct gswip_priv;
 #define GRX500_CPU_PORT			0
 #define GRX500_WAN_PORT			15
 
+/* VLANs and PPPoE sessions on the WAN port the routing engine can use. The
+ * tables for PPPoE have 16 entries, but there are only 15 groups of sub-interface
+ * IDs before the one of the frames from the CPU.
+ */
+#define GRX500_ENCAPS			15
+
 /* PMAC registers, in the switch register range */
 #define GRX500_PMAC_CTRL_0		0xd03
 #define  GRX500_PMAC_CTRL_0_PADEN	BIT(8)
@@ -55,6 +61,8 @@ int grx500_pmac_tbl_write(struct gswip_priv *priv, unsigned int table,
 
 int grx500_port_setup_tc(struct dsa_switch *ds, int port,
 			 enum tc_setup_type type, void *type_data);
+void grx500_port_vlan_filtering(struct dsa_switch *ds, int port,
+				bool vlan_filtering);
 void grx500_offload_add_switch(struct gswip_priv *priv, bool wan);
 void grx500_offload_remove_switch(struct gswip_priv *priv);
 

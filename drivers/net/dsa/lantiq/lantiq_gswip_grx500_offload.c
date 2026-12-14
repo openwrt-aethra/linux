@@ -61,14 +61,39 @@
 #define GRX500_PAE_TBL_CTRL		0x46d
 
 /* PCE tables */
+#define GRX500_PCE_ACTIVE_VLAN		GSWIP_TABLE_ACTIVE_VLAN
 #define GRX500_PCE_PPPOE		0x03
 #define GRX500_PCE_RULE			0x0f
 #define GRX500_PCE_MAC_DA		0x16
 #define GRX500_PCE_PARSER_FLAGS		0x18
+#define GRX500_PCE_EG_VLAN		0x1e
+
+/* What a port does with the VLAN tag of the frames it sends. The index in the
+ * table is the sum of the start index of the port and the group (the bits 12 to 8)
+ * of the destination sub-interface ID, which comes from the session. Frames
+ * without a session have the group 0 or 16. An entry which is not enabled leaves
+ * the decision to the VLAN tables.
+ *
+ * A port which is not in the sub-interface mode uses the FID as the group, and
+ * would find the entries of the other ports.
+ */
+#define GRX500_EVLANCFG(port)		(0x541 + (port) * 0x10)
+#define  GRX500_EVLANCFG_SUBIF		BIT(15)
+/* Start indices */
+#define GRX500_EG_VLAN_WAN		0
+#define GRX500_EG_VLAN_LINK		32
+#define GRX500_EG_VLAN_CPU		64
+#define GRX500_EG_VLAN_NONE		96	/* no entry is enabled */
+#define GRX500_EG_VLAN_GROUPS		32
+#define GRX500_EG_VLAN_VAL0_EN		BIT(0)
+#define GRX500_EG_VLAN_VAL1_REMOVE	BIT(2)
+#define GRX500_EG_VLAN_VAL1_INSERT	BIT(3)
+#define GRX500_EG_VLAN_VAL1_VID		GENMASK(15, 4)
 
 /* Flow rule key */
 #define GRX500_RULE_KEY0_PORT		GENMASK(7, 0)
-#define GRX500_RULE_KEY0_UNUSED		GENMASK(15, 8)
+#define GRX500_RULE_KEY0_VLAN		GENMASK(15, 8)
+#define GRX500_RULE_KEY0_ANY_VLAN	0xff
 #define GRX500_RULE_KEY5_MAC_SA		GENMASK(7, 0)
 #define GRX500_RULE_KEY5_MAC_DA		GENMASK(15, 8)
 #define GRX500_RULE_KEY7_PPPOE		GENMASK(15, 8)
@@ -98,6 +123,7 @@
 #define GRX500_FLAG_END			BIT(1)
 /* All frames on the links between the switches */
 #define GRX500_FLAG_SPECIAL_TAG		BIT(8)
+#define GRX500_FLAG_VLAN		BIT(9)	/* exactly one */
 #define GRX500_FLAG_PPPOE		BIT(14)
 #define GRX500_FLAG_IPV4		BIT(15)
 /* Upper half */
@@ -122,8 +148,11 @@
 /* A session has only 8 bits for the index of the source address */
 #define GRX500_PAE_SRC_MACS		256
 #define GRX500_PAE_MTUS			8
-/* The same for the PCE */
-#define GRX500_PAE_PPPOES		16
+/* The entry of an encapsulation in the active VLAN table, and its group of
+ * sub-interface IDs
+ */
+#define GRX500_ENCAP_VLAN(n)		(GSWIP_MAX_PORTS + 1 + (n))
+#define GRX500_ENCAP_GROUP(n)		(1 + (n))
 /* The engine follows the chain of a hash value up to this length */
 #define GRX500_PAE_CHAIN_MAX		15
 
@@ -132,6 +161,7 @@
 
 #define GRX500_SESS_KEY4_EXT_ID		GENMASK(7, 0)
 #define GRX500_SESS_KEY4_VALID		BIT(15)
+#define GRX500_SESS_VAL1_SUBIF_GROUP	GENMASK(15, 11)
 #define GRX500_SESS_VAL2_NO_IP		0x7ff
 #define GRX500_SESS_VAL4_MTU		GENMASK(2, 0)
 #define GRX500_SESS_VAL4_MAC_SA		GENMASK(15, 8)
@@ -162,6 +192,8 @@ enum {
 	GRX500_WAN_FLAGS_PLAIN,
 	GRX500_WAN_FLAGS_PLAIN_LINK,
 	GRX500_WAN_FLAGS_PPPOE,
+	GRX500_WAN_FLAGS_VLAN,
+	GRX500_WAN_FLAGS_VLAN_PPPOE,
 };
 
 struct grx500_pae_tbl {
@@ -198,7 +230,14 @@ struct grx500_sess {
 struct grx500_router_mac {
 	u8 mac[ETH_ALEN];
 	u8 port;
-	s8 pppoe;			/* index of the session, or -1 */
+	s8 encap;			/* index, or -1 */
+	unsigned int ref;
+};
+
+/* What is between the Ethernet and the IP header on the WAN port, 0 if none */
+struct grx500_encap {
+	u16 vlan;
+	u16 pppoe;
 	unsigned int ref;
 };
 
@@ -225,6 +264,7 @@ struct grx500_flow_spec {
 	u8 mac_mask[2 * ETH_ALEN];
 	u8 out;				/* port */
 	bool up;			/* LAN to WAN */
+	u16 vlan;			/* on the WAN port, or 0 */
 	u16 pppoe;			/* session ID if "up", or 0 */
 	unsigned int mtu;
 };
@@ -243,7 +283,7 @@ struct grx500_flow {
 	int ip[3];
 	int mac[2];
 	int mtu;
-	int pppoe;
+	int encap;
 	int router_mac;
 
 	u32 count;
@@ -255,6 +295,7 @@ struct grx500_offload {
 	struct gswip_priv *wan;
 	unsigned int num_blocks;
 	bool running;
+	bool vlan_filtering;		/* on the WAN port */
 
 	struct grx500_eth_link *up[GRX500_LAN_PORTS];
 	struct grx500_eth_link *down[GRX500_LAN_PORTS];
@@ -264,7 +305,7 @@ struct grx500_offload {
 	struct grx500_ip_tbl ip;
 	struct grx500_pae_tbl mac;
 	struct grx500_pae_tbl mtu;
-	struct grx500_pae_tbl pppoe;
+	struct grx500_encap encap[GRX500_ENCAPS];
 	struct grx500_sess *sess;
 	DECLARE_BITMAP(sess_used, GRX500_PAE_SESSIONS);
 	unsigned int num_sess;
@@ -277,7 +318,6 @@ static DEFINE_MUTEX(grx500_offload_lock);
 static struct grx500_offload grx500_offload = {
 	.mac = { .id = GRX500_PAE_MAC, .size = GRX500_PAE_MACS },
 	.mtu = { .id = GRX500_PAE_MTU, .size = GRX500_PAE_MTUS },
-	.pppoe = { .id = GRX500_PAE_PPPOE, .size = GRX500_PAE_PPPOES },
 };
 static LIST_HEAD(grx500_block_cb_list);
 
@@ -423,7 +463,7 @@ static void grx500_rule_init(u16 *key, u16 *val, int port, int flags_lsb,
 			     int flags_msb)
 {
 	memset(key, 0xff, GRX500_TBL_WORDS * sizeof(*key));
-	key[0] = GRX500_RULE_KEY0_UNUSED |
+	key[0] = FIELD_PREP(GRX500_RULE_KEY0_VLAN, GRX500_RULE_KEY0_ANY_VLAN) |
 		 FIELD_PREP(GRX500_RULE_KEY0_PORT, port);
 	key[12] = FIELD_PREP(GRX500_RULE_KEY12_FLAGS_LSB, flags_lsb) |
 		  FIELD_PREP(GRX500_RULE_KEY12_FLAGS_MSB, flags_msb);
@@ -439,50 +479,58 @@ static void grx500_rule_init(u16 *key, u16 *val, int port, int flags_lsb,
 }
 
 /* Also the index of the flow rule of a link */
-static unsigned int grx500_ext_id(int port, int pppoe, bool udp)
+static unsigned int grx500_ext_id(int port, int encap, bool udp)
 {
-	/* Every PPPoE session is like a port of its own */
-	if (pppoe >= 0)
-		port = GSWIP_MAX_PORTS + pppoe;
+	/* Every encapsulation is like a port of its own */
+	if (encap >= 0)
+		port = GSWIP_MAX_PORTS + encap;
 
 	return port << 1 | udp;
 }
 
 /* Let the routing engine look at the plain TCP and UDP packets a port receives,
- * for one entry of the MAC address table or (-1) for all addresses. With a PPPoE
- * session, only at the packets of this session.
+ * for one entry of the MAC address table or (-1) for all addresses, and only for
+ * those with the given encapsulation or (-1) without any.
  */
-static int grx500_accel_rules_write(struct gswip_priv *priv, unsigned int index,
-				    int port, int mac_idx, int pppoe,
-				    bool enable)
+static int grx500_accel_rules_write(struct grx500_offload *off,
+				    unsigned int index, int port, int mac_idx,
+				    int encap, bool enable)
 {
 	u16 key[GRX500_TBL_WORDS], val[GRX500_TBL_WORDS];
+	const struct grx500_encap *e = NULL;
 	int err, udp, flags;
 
 	/* Otherwise a frame of a VLAN or a PPPoE session could use the session
 	 * of a connection without them
 	 */
-	if (pppoe >= 0)
-		flags = GRX500_WAN_FLAGS_PPPOE;
-	else if (port == GRX500_WAN_PORT)
+	if (encap >= 0) {
+		e = &off->encap[encap];
+		flags = !e->vlan ? GRX500_WAN_FLAGS_PPPOE :
+			e->pppoe ? GRX500_WAN_FLAGS_VLAN_PPPOE :
+				   GRX500_WAN_FLAGS_VLAN;
+	} else if (port == GRX500_WAN_PORT) {
 		flags = GRX500_WAN_FLAGS_PLAIN;
-	else
+	} else {
 		flags = GRX500_WAN_FLAGS_PLAIN_LINK;
+	}
 
 	for (udp = 0; udp < 2; udp++) {
 		grx500_rule_init(key, val, port, flags,
 				 udp ? GRX500_WAN_FLAGS_UDP :
 				       GRX500_WAN_FLAGS_TCP);
-		if (pppoe >= 0)
-			FIELD_MODIFY(GRX500_RULE_KEY7_PPPOE, &key[7], pppoe);
+		if (e && e->vlan)
+			FIELD_MODIFY(GRX500_RULE_KEY0_VLAN, &key[0],
+				     GRX500_ENCAP_VLAN(encap));
+		if (e && e->pppoe)
+			FIELD_MODIFY(GRX500_RULE_KEY7_PPPOE, &key[7], encap);
 		if (mac_idx >= 0)
 			key[5] = FIELD_PREP(GRX500_RULE_KEY5_MAC_DA, mac_idx) |
 				 GRX500_RULE_KEY5_MAC_SA;
 		val[9] = FIELD_PREP(GRX500_RULE_VAL9_EXT_ID,
-				    grx500_ext_id(port, pppoe, udp)) |
+				    grx500_ext_id(port, encap, udp)) |
 			 GRX500_RULE_VAL9_ACCEL | GRX500_RULE_VAL9_ROUTE_EN;
-		err = grx500_pce_write(priv, GRX500_PCE_RULE, index + udp, key,
-				       val, enable);
+		err = grx500_pce_write(off->wan, GRX500_PCE_RULE, index + udp,
+				       key, val, enable);
 		if (err)
 			return err;
 	}
@@ -510,21 +558,20 @@ static int grx500_steer_rule_write(struct gswip_priv *priv, unsigned int index,
 }
 
 static int grx500_router_mac_write(struct grx500_offload *off, bool wan,
-				   int port, int idx, int pppoe, bool enable)
+				   int port, int idx, int encap, bool enable)
 {
 	if (wan)
-		return grx500_accel_rules_write(off->wan,
-						GRX500_WAN_RULE(idx, 0), port,
-						idx, pppoe, enable);
+		return grx500_accel_rules_write(off, GRX500_WAN_RULE(idx, 0),
+						port, idx, encap, enable);
 
 	return grx500_steer_rule_write(off->lan, idx, port, idx, enable);
 }
 
-/* Enable the offload for frames a port receives for a MAC address, and in a
- * PPPoE session or (-1) without PPPoE
+/* Enable the offload for frames a port receives for a MAC address, with an
+ * encapsulation or (-1) without any
  */
 static int grx500_router_mac_get(struct grx500_offload *off, bool wan, int port,
-				 const u8 *mac, int pppoe)
+				 const u8 *mac, int encap)
 {
 	struct grx500_router_mac *tbl = wan ? off->wan_mac : off->lan_mac;
 	u16 key[GRX500_TBL_WORDS] = {
@@ -538,7 +585,7 @@ static int grx500_router_mac_get(struct grx500_offload *off, bool wan, int port,
 				idx = i;
 			continue;
 		}
-		if (tbl[i].port == port && tbl[i].pppoe == pppoe &&
+		if (tbl[i].port == port && tbl[i].encap == encap &&
 		    ether_addr_equal(tbl[i].mac, mac)) {
 			tbl[i].ref++;
 			return i;
@@ -551,13 +598,13 @@ static int grx500_router_mac_get(struct grx500_offload *off, bool wan, int port,
 			       idx, key, NULL, true);
 	if (err)
 		return err;
-	err = grx500_router_mac_write(off, wan, port, idx, pppoe, true);
+	err = grx500_router_mac_write(off, wan, port, idx, encap, true);
 	if (err)
 		return err;
 
 	ether_addr_copy(tbl[idx].mac, mac);
 	tbl[idx].port = port;
-	tbl[idx].pppoe = pppoe;
+	tbl[idx].encap = encap;
 	tbl[idx].ref = 1;
 
 	return idx;
@@ -570,7 +617,7 @@ static void grx500_router_mac_put(struct grx500_offload *off, bool wan, int idx)
 	if (idx < 0 || --tbl[idx].ref)
 		return;
 
-	grx500_router_mac_write(off, wan, tbl[idx].port, idx, tbl[idx].pppoe,
+	grx500_router_mac_write(off, wan, tbl[idx].port, idx, tbl[idx].encap,
 				false);
 }
 
@@ -615,34 +662,78 @@ static void grx500_pae_tbl_put(struct grx500_offload *off,
 	grx500_pae_write(off->wan, tbl->id, idx, NULL, NULL, false);
 }
 
-/* The routing engine needs the session ID for the headers it adds, and the flow
- * rules for the packets from the WAN. They have a table each, use the same index.
+/* An encapsulation uses the same index in all tables. The IDs are in those of the
+ * PCE for the flow rules, and to find the VLAN tag of the frames the WAN port
+ * sends, and in that of the routing engine for the PPPoE headers it adds.
  */
-static int grx500_pppoe_get(struct grx500_offload *off, u16 sid)
+static int grx500_encap_write(struct grx500_offload *off, int idx,
+			      const struct grx500_encap *e, bool valid)
 {
-	const u16 key[GRX500_TBL_WORDS] = { sid };
-	int idx, err;
+	const u16 sid[GRX500_TBL_WORDS] = { e->pppoe };
+	const u16 vid[GRX500_TBL_WORDS] = { e->vlan };
+	const u16 tag[GRX500_TBL_WORDS] = {
+		GRX500_EG_VLAN_VAL0_EN,
+		GRX500_EG_VLAN_VAL1_INSERT |
+		FIELD_PREP(GRX500_EG_VLAN_VAL1_VID, e->vlan)
+	};
+	int err = 0;
 
-	idx = grx500_pae_tbl_get(off, &off->pppoe, 0, GRX500_PAE_PPPOES, sid);
-	if (idx < 0 || off->pppoe.ref[idx] > 1)
-		return idx;
+	if (e->pppoe) {
+		err = grx500_pce_write(off->wan, GRX500_PCE_PPPOE, idx, sid,
+				       NULL, valid);
+		err = err ?: grx500_pae_write(off->wan, GRX500_PAE_PPPOE, idx,
+					      NULL, sid, valid);
+	}
+	if (e->vlan) {
+		err = err ?: grx500_pce_write(off->wan, GRX500_PCE_ACTIVE_VLAN,
+					      GRX500_ENCAP_VLAN(idx), vid, NULL,
+					      valid);
+		err = err ?: grx500_pce_write(off->wan, GRX500_PCE_EG_VLAN,
+					      GRX500_EG_VLAN_WAN +
+					      GRX500_ENCAP_GROUP(idx), NULL,
+					      valid ? tag : NULL, valid);
+	}
 
-	err = grx500_pce_write(off->wan, GRX500_PCE_PPPOE, idx, key, NULL,
-			       true);
+	return err;
+}
+
+static int grx500_encap_get(struct grx500_offload *off, u16 vlan, u16 pppoe)
+{
+	struct grx500_encap *tbl = off->encap;
+	int i, err, idx = -1;
+
+	for (i = 0; i < GRX500_ENCAPS; i++) {
+		if (!tbl[i].ref) {
+			if (idx < 0)
+				idx = i;
+			continue;
+		}
+		if (tbl[i].vlan == vlan && tbl[i].pppoe == pppoe) {
+			tbl[i].ref++;
+			return i;
+		}
+	}
+	if (idx < 0)
+		return -ENOSPC;
+
+	tbl[idx].vlan = vlan;
+	tbl[idx].pppoe = pppoe;
+	err = grx500_encap_write(off, idx, &tbl[idx], true);
 	if (err) {
-		grx500_pae_tbl_put(off, &off->pppoe, idx);
+		grx500_encap_write(off, idx, &tbl[idx], false);
 		return err;
 	}
+	tbl[idx].ref = 1;
 
 	return idx;
 }
 
-static void grx500_pppoe_put(struct grx500_offload *off, int idx)
+static void grx500_encap_put(struct grx500_offload *off, int idx)
 {
-	grx500_pae_tbl_put(off, &off->pppoe, idx);
-	if (idx >= 0 && !off->pppoe.ref[idx])
-		grx500_pce_write(off->wan, GRX500_PCE_PPPOE, idx, NULL, NULL,
-				 false);
+	if (idx < 0 || --off->encap[idx].ref)
+		return;
+
+	grx500_encap_write(off, idx, &off->encap[idx], false);
 }
 
 /* Index of the address in the table, or of a free place for it. IPv4 addresses
@@ -910,13 +1001,15 @@ static int grx500_flow_parse_match(struct grx500_offload *off,
 	struct flow_match_basic basic;
 	struct flow_match_ports ports;
 	struct flow_match_meta meta;
+	struct flow_match_vlan vlan;
 	struct dsa_port *dp;
 
-	/* Anything else, such as a VLAN, is not supported */
+	/* Anything else is not supported */
 	if (rule->match.dissector->used_keys &
 	    ~(BIT_ULL(FLOW_DISSECTOR_KEY_META) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+	      BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
@@ -991,8 +1084,20 @@ static int grx500_flow_parse_match(struct grx500_offload *off,
 
 	spec->key.port = dp->index;
 	spec->up = grx500_is_lan(off, dp);
+	if (!spec->up && !grx500_is_wan(off, dp))
+		return -EOPNOTSUPP;
 
-	return spec->up || grx500_is_wan(off, dp) ? 0 : -EOPNOTSUPP;
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
+		flow_rule_match_vlan(rule, &vlan);
+		/* A bridge can have the same VLAN in the active VLAN table */
+		if (spec->up || off->vlan_filtering || !vlan.key->vlan_id ||
+		    vlan.mask->vlan_id != VLAN_VID_MASK ||
+		    vlan.key->vlan_tpid != htons(ETH_P_8021Q))
+			return -EOPNOTSUPP;
+		spec->vlan = vlan.key->vlan_id;
+	}
+
+	return 0;
 }
 
 static int grx500_flow_mangle_eth(struct grx500_flow_spec *spec,
@@ -1138,6 +1243,18 @@ static int grx500_flow_parse_action(struct grx500_offload *off,
 		case FLOW_ACTION_CSUM:
 			/* The engine always updates the checksums */
 			break;
+		case FLOW_ACTION_VLAN_PUSH:
+			/* The outer header comes first */
+			if (!spec->up || spec->vlan || spec->pppoe ||
+			    !act->vlan.vid ||
+			    act->vlan.proto != htons(ETH_P_8021Q))
+				return -EOPNOTSUPP;
+			spec->vlan = act->vlan.vid;
+			break;
+		case FLOW_ACTION_VLAN_POP:
+			if (spec->up || !spec->vlan)
+				return -EOPNOTSUPP;
+			break;
 		case FLOW_ACTION_PPPOE_PUSH:
 			if (!spec->up || spec->pppoe || !act->pppoe.sid)
 				return -EOPNOTSUPP;
@@ -1180,8 +1297,8 @@ static void grx500_flow_unprogram(struct grx500_offload *off,
 
 	grx500_router_mac_put(off, flow->spec.up, flow->router_mac);
 	flow->router_mac = -1;
-	grx500_pppoe_put(off, flow->pppoe);
-	flow->pppoe = -1;
+	grx500_encap_put(off, flow->encap);
+	flow->encap = -1;
 	grx500_pae_tbl_put(off, &off->mtu, flow->mtu);
 	flow->mtu = -1;
 	for (i = 0; i < ARRAY_SIZE(flow->mac); i++) {
@@ -1194,11 +1311,12 @@ static void grx500_flow_unprogram(struct grx500_offload *off,
 	}
 }
 
-/* "pppoe" is the session ID on the WAN port for both directions, or 0. The
- * caller cleans up after an error.
+/* "up" is the direction from the LAN to the WAN, which tells the encapsulation.
+ * The caller cleans up after an error.
  */
 static int grx500_flow_program(struct grx500_offload *off,
-			       struct grx500_flow *flow, u16 pppoe)
+			       struct grx500_flow *flow,
+			       const struct grx500_flow_spec *up)
 {
 	const struct grx500_flow_spec *spec = &flow->spec;
 	const struct grx500_flow_key *fkey = &spec->key;
@@ -1237,15 +1355,20 @@ static int grx500_flow_program(struct grx500_offload *off,
 				       spec->mtu + 1);
 	if (flow->mtu < 0)
 		return flow->mtu;
-	if (pppoe) {
-		flow->pppoe = grx500_pppoe_get(off, pppoe);
-		if (flow->pppoe < 0)
-			return flow->pppoe;
-		val[6] = FIELD_PREP(GRX500_SESS_VAL6_PPPOE, flow->pppoe);
+	if (up->vlan || up->pppoe) {
+		flow->encap = grx500_encap_get(off, up->vlan, up->pppoe);
+		if (flow->encap < 0)
+			return flow->encap;
+	}
+	if (up->vlan)
+		val[1] = FIELD_PREP(GRX500_SESS_VAL1_SUBIF_GROUP,
+				    GRX500_ENCAP_GROUP(flow->encap));
+	if (up->pppoe) {
+		val[6] = FIELD_PREP(GRX500_SESS_VAL6_PPPOE, flow->encap);
 		val[12] = GRX500_SESS_VAL12_PPPOE;
 	}
-	/* The packets from the LAN have no PPPoE header yet */
-	ext_id = grx500_ext_id(fkey->port, spec->up ? -1 : flow->pppoe,
+	/* The packets from the LAN are not encapsulated yet */
+	ext_id = grx500_ext_id(fkey->port, spec->up ? -1 : flow->encap,
 			       fkey->udp);
 
 	key[0] = flow->ip[0];
@@ -1286,7 +1409,7 @@ static int grx500_flow_program(struct grx500_offload *off,
 	 */
 	flow->router_mac = grx500_router_mac_get(off, spec->up, spec->out,
 						 spec->mac + ETH_ALEN,
-						 spec->up ? flow->pppoe : -1);
+						 spec->up ? flow->encap : -1);
 
 	return min(flow->router_mac, 0);
 }
@@ -1322,9 +1445,9 @@ static bool grx500_is_reply(const struct grx500_flow *a,
 static int grx500_flow_pair(struct grx500_offload *off,
 			    struct grx500_flow *flow)
 {
+	const struct grx500_flow_spec *up;
 	struct grx500_flow_key key;
 	struct grx500_flow *reply;
-	u16 pppoe;
 	int err;
 
 	grx500_reply_key(&flow->spec, &key);
@@ -1332,15 +1455,16 @@ static int grx500_flow_pair(struct grx500_offload *off,
 				       grx500_flow_key_params);
 	if (!reply)
 		return 0;
-	if (reply->reply || !grx500_is_reply(flow, reply))
+	if (reply->reply || !grx500_is_reply(flow, reply) ||
+	    reply->spec.vlan != flow->spec.vlan)
 		return -EOPNOTSUPP;
 	/* Netfilter tries again every second as long as there are packets */
 	if (off->num_sess + 2 > GRX500_PAE_SESSIONS)
 		return -ENOSPC;
 
-	pppoe = flow->spec.up ? flow->spec.pppoe : reply->spec.pppoe;
-	err = grx500_flow_program(off, flow, pppoe);
-	err = err ?: grx500_flow_program(off, reply, pppoe);
+	up = flow->spec.up ? &flow->spec : &reply->spec;
+	err = grx500_flow_program(off, flow, up);
+	err = err ?: grx500_flow_program(off, reply, up);
 	if (err) {
 		grx500_flow_unprogram(off, flow);
 		grx500_flow_unprogram(off, reply);
@@ -1383,7 +1507,7 @@ static int grx500_flow_replace(struct grx500_block *block,
 	memset(flow->ip, 0xff, sizeof(flow->ip));
 	memset(flow->mac, 0xff, sizeof(flow->mac));
 	flow->mtu = -1;
-	flow->pppoe = -1;
+	flow->encap = -1;
 	flow->router_mac = -1;
 
 	err = grx500_flow_parse_match(off, f, &flow->spec);
@@ -1506,8 +1630,8 @@ static void grx500_link_stop(struct grx500_offload *off, int port)
 
 	RCU_INIT_POINTER(data->remote_user[port], NULL);
 
-	grx500_accel_rules_write(off->wan, grx500_ext_id(port, -1, false), port,
-				 -1, -1, false);
+	grx500_accel_rules_write(off, grx500_ext_id(port, -1, false), port, -1,
+				 -1, false);
 	grx500_eg_chan_set(off->lan, GRX500_CPU_PORT, GRX500_LINK_CLASS(port),
 			   GRX500_LINK_CLASS(port), 0);
 	regmap_clear_bits(map, GSWIP_SDMA_PCTRLp(port), GSWIP_SDMA_PCTRL_EN);
@@ -1580,8 +1704,8 @@ static int grx500_link_start(struct grx500_offload *off, struct dsa_port *lan)
 	regmap_set_bits(map, GSWIP_FDMA_PCTRLp(port), GSWIP_FDMA_PCTRL_EN);
 	regmap_set_bits(map, GSWIP_SDMA_PCTRLp(port), GSWIP_SDMA_PCTRL_EN);
 
-	err = grx500_accel_rules_write(off->wan, grx500_ext_id(port, -1, false),
-				       port, -1, -1, true);
+	err = grx500_accel_rules_write(off, grx500_ext_id(port, -1, false), port,
+				       -1, -1, true);
 	if (err)
 		return err;
 
@@ -1609,6 +1733,73 @@ static void grx500_offload_flow_free(void *ptr, void *arg)
 	kfree(flow);
 }
 
+/* The WAN port adds the VLAN tag of the encapsulation of a session. The links
+ * remove it. The CPU port sends all frames as they are.
+ */
+static int grx500_eg_vlan_init(struct grx500_offload *off)
+{
+	const u16 remove[GRX500_TBL_WORDS] = {
+		GRX500_EG_VLAN_VAL0_EN, GRX500_EG_VLAN_VAL1_REMOVE
+	};
+	const u16 keep[GRX500_TBL_WORDS] = { GRX500_EG_VLAN_VAL0_EN };
+	int i, err;
+
+	for (i = 0; i < GRX500_EG_VLAN_GROUPS; i++) {
+		bool encap = i >= GRX500_ENCAP_GROUP(0) &&
+			     i < GRX500_ENCAP_GROUP(GRX500_ENCAPS);
+
+		err = grx500_pce_write(off->wan, GRX500_PCE_EG_VLAN,
+				       GRX500_EG_VLAN_WAN + i, NULL, NULL,
+				       false);
+		err = err ?: grx500_pce_write(off->wan, GRX500_PCE_EG_VLAN,
+					      GRX500_EG_VLAN_LINK + i, NULL,
+					      encap ? remove : NULL, false);
+		err = err ?: grx500_pce_write(off->wan, GRX500_PCE_EG_VLAN,
+					      GRX500_EG_VLAN_CPU + i, NULL,
+					      keep, false);
+		err = err ?: grx500_pce_write(off->wan, GRX500_PCE_EG_VLAN,
+					      GRX500_EG_VLAN_NONE + i, NULL,
+					      NULL, false);
+		if (err)
+			return err;
+	}
+
+	for (i = 1; i < GRX500_LAN_PORTS; i++)
+		regmap_write(off->wan->gswip, GRX500_EVLANCFG(i),
+			     GRX500_EVLANCFG_SUBIF | GRX500_EG_VLAN_LINK);
+	regmap_write(off->wan->gswip, GRX500_EVLANCFG(GRX500_WAN_PORT),
+		     GRX500_EVLANCFG_SUBIF | GRX500_EG_VLAN_WAN);
+	regmap_write(off->wan->gswip, GRX500_EVLANCFG(GRX500_CPU_PORT),
+		     GRX500_EVLANCFG_SUBIF | GRX500_EG_VLAN_NONE);
+
+	return 0;
+}
+
+/* The switch cannot remove the VLAN tag of a frame from a transparent port. For
+ * the offload, the WAN port is not transparent. The CPU port keeps the tags, so
+ * that nothing changes for the software. With VLAN filtering, the VLAN tables
+ * decide, and the WAN port is not transparent anyway.
+ */
+static void grx500_wan_process_tags(struct grx500_offload *off, bool enable)
+{
+	struct regmap *map = off->wan->gswip;
+
+	if (off->vlan_filtering)
+		return;
+
+	if (enable) {
+		regmap_write(map, GRX500_EVLANCFG(GRX500_CPU_PORT),
+			     GRX500_EVLANCFG_SUBIF | GRX500_EG_VLAN_CPU);
+		regmap_clear_bits(map, GSWIP_PCE_PCTRL_0p(GRX500_WAN_PORT),
+				  GSWIP_PCE_PCTRL_0_TVM);
+	} else {
+		regmap_set_bits(map, GSWIP_PCE_PCTRL_0p(GRX500_WAN_PORT),
+				GSWIP_PCE_PCTRL_0_TVM);
+		regmap_write(map, GRX500_EVLANCFG(GRX500_CPU_PORT),
+			     GRX500_EVLANCFG_SUBIF | GRX500_EG_VLAN_NONE);
+	}
+}
+
 static void grx500_offload_stop(struct grx500_offload *off)
 {
 	int i;
@@ -1626,12 +1817,13 @@ static void grx500_offload_stop(struct grx500_offload *off)
 		if (off->wan_mac[i].ref)
 			grx500_router_mac_write(off, true,
 						off->wan_mac[i].port, i,
-						off->wan_mac[i].pppoe, false);
+						off->wan_mac[i].encap, false);
 	}
 	for (i = 1; i < GRX500_LAN_PORTS; i++)
 		if (off->up[i])
 			grx500_link_stop(off, i);
 	synchronize_net();
+	grx500_wan_process_tags(off, false);
 
 	for_each_set_bit(i, off->sess_used, GRX500_PAE_SESSIONS)
 		grx500_sess_clear(off, i);
@@ -1646,7 +1838,6 @@ static void grx500_offload_stop(struct grx500_offload *off)
 	off->ip.word = NULL;
 	grx500_pae_tbl_free(&off->mac);
 	grx500_pae_tbl_free(&off->mtu);
-	grx500_pae_tbl_free(&off->pppoe);
 }
 
 static int grx500_pae_tbl_alloc(struct grx500_pae_tbl *tbl)
@@ -1673,6 +1864,7 @@ static int grx500_offload_start(struct grx500_offload *off)
 
 	memset(off->lan_mac, 0, sizeof(off->lan_mac));
 	memset(off->wan_mac, 0, sizeof(off->wan_mac));
+	memset(off->encap, 0, sizeof(off->encap));
 	bitmap_zero(off->sess_used, GRX500_PAE_SESSIONS);
 	off->num_sess = 0;
 	/* From here on, grx500_offload_stop() cleans up */
@@ -1687,7 +1879,6 @@ static int grx500_offload_start(struct grx500_offload *off)
 	err = off->sess && off->ip.ref && off->ip.word ? 0 : -ENOMEM;
 	err = err ?: grx500_pae_tbl_alloc(&off->mac);
 	err = err ?: grx500_pae_tbl_alloc(&off->mtu);
-	err = err ?: grx500_pae_tbl_alloc(&off->pppoe);
 	if (err)
 		goto err_stop;
 
@@ -1721,6 +1912,17 @@ static int grx500_offload_start(struct grx500_offload *off)
 					       GRX500_FLAG_PPPOE, 0,
 					       GRX500_FLAG_IPV4 |
 					       GRX500_FLAG_END);
+	err = err ?: grx500_parser_flags_write(off->wan, GRX500_WAN_FLAGS_VLAN,
+					       GRX500_FLAG_VLAN, 0,
+					       GRX500_FLAG_IPV4 |
+					       GRX500_FLAG_END);
+	err = err ?: grx500_parser_flags_write(off->wan,
+					       GRX500_WAN_FLAGS_VLAN_PPPOE,
+					       GRX500_FLAG_VLAN |
+					       GRX500_FLAG_PPPOE, 0,
+					       GRX500_FLAG_IPV4 |
+					       GRX500_FLAG_END);
+	err = err ?: grx500_eg_vlan_init(off);
 	/* GSWIP-R decides about the frames on the links */
 	err = err ?: grx500_parser_flags_write(off->lan, 0, 0,
 					       GRX500_FLAG_TCP |
@@ -1733,6 +1935,7 @@ static int grx500_offload_start(struct grx500_offload *off)
 		if (err)
 			goto err_stop;
 	}
+	grx500_wan_process_tags(off, true);
 
 	return 0;
 
@@ -1840,6 +2043,30 @@ int grx500_port_setup_tc(struct dsa_switch *ds, int port,
 	return grx500_setup_ft_block(&grx500_offload, type_data);
 }
 
+/* Called after the common code has changed the mode of the port */
+void grx500_port_vlan_filtering(struct dsa_switch *ds, int port,
+				bool vlan_filtering)
+{
+	struct grx500_offload *off = &grx500_offload;
+	struct gswip_priv *priv = ds->priv;
+	bool running;
+
+	guard(mutex)(&grx500_offload_lock);
+
+	if (priv != off->wan || port != GRX500_WAN_PORT)
+		return;
+
+	/* Without the connections, which may be in a VLAN */
+	running = off->running;
+	grx500_offload_stop(off);
+	off->vlan_filtering = vlan_filtering;
+	regmap_update_bits(priv->gswip, GSWIP_PCE_PCTRL_0p(port),
+			   GSWIP_PCE_PCTRL_0_TVM,
+			   vlan_filtering ? 0 : GSWIP_PCE_PCTRL_0_TVM);
+	if (running)
+		grx500_offload_start(off);
+}
+
 void grx500_offload_add_switch(struct gswip_priv *priv, bool wan)
 {
 	guard(mutex)(&grx500_offload_lock);
@@ -1858,8 +2085,10 @@ void grx500_offload_remove_switch(struct gswip_priv *priv)
 		return;
 
 	grx500_offload_stop(&grx500_offload);
-	if (priv == grx500_offload.wan)
+	if (priv == grx500_offload.wan) {
 		grx500_offload.wan = NULL;
-	else
+		grx500_offload.vlan_filtering = false;
+	} else {
 		grx500_offload.lan = NULL;
+	}
 }
