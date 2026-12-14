@@ -830,8 +830,8 @@ skip_cdesc:
 
 	/* result descriptors */
 	for_each_sg(dst, sg, sreq->nr_dst, i) {
-		bool last = (i == sreq->nr_dst - 1);
 		u32 len = sg_dma_len(sg);
+		bool last;
 
 		/* only allow the part of the buffer we know we need */
 		if (len > totlen_dst)
@@ -839,6 +839,7 @@ skip_cdesc:
 		if (unlikely(!len))
 			break;
 		totlen_dst -= len;
+		last = !totlen_dst;
 
 		/* skip over AAD space in buffer - not written */
 		if (assoclen) {
