@@ -2,6 +2,9 @@
 /*
  * GSWIP 3.0 PCE parser microcode (version V30_13 of the Intel UGW switch API)
  *
+ * Other than in this version, frames have FLAG_1STAG if the type of the first
+ * VLAN tag is 0x88A8. The last entry sets it.
+ *
  * Copyright (c) 2012, 2014, 2015 Lantiq Deutschland GmbH
  */
 
@@ -45,6 +48,7 @@ enum {
 	GSWIP3_FLAG_GRE = 3,
 	GSWIP3_FLAG_LEN = 4,
 	GSWIP3_FLAG_GREK = 5,
+	GSWIP3_FLAG_1STAG = 6,
 	GSWIP3_FLAG_ITAG = 8,
 	GSWIP3_FLAG_1VLAN = 9,
 	GSWIP3_FLAG_2VLAN = 10,
@@ -83,7 +87,7 @@ static const struct gswip_pce_microcode gswip3_pce_microcode[] = {
 	/*		value	mask	ns   fields	    L  type    flags	     ipv4_len */
 	GSWIP3_MC_ENTRY(0x88C3, 0xFFFF,   1, OUT_ITAG0,   4, INSTR,   FLAG_ITAG,      0),
 	GSWIP3_MC_ENTRY(0x8100, 0xFFFF,   4, OUT_1VTAG0,  2, INSTR,   FLAG_1VLAN,     0),
-	GSWIP3_MC_ENTRY(0x88A8, 0xFFFF,   4, OUT_1VTAG0,  2, INSTR,   FLAG_1VLAN,     0),
+	GSWIP3_MC_ENTRY(0x88A8, 0xFFFF, 255, OUT_1VTAG0,  2, INSTR,   FLAG_1VLAN,     0),
 	GSWIP3_MC_ENTRY(0x0000, 0x0000,  15, OUT_NONE,    0, INSTR,   FLAG_NO,        0),
 	GSWIP3_MC_ENTRY(0x8100, 0xFFFF,   7, OUT_2VTAG0,  2, INSTR,   FLAG_2VLAN,     0),
 	GSWIP3_MC_ENTRY(0x88A8, 0xFFFF,   7, OUT_2VTAG0,  2, INSTR,   FLAG_2VLAN,     0),
@@ -336,5 +340,5 @@ static const struct gswip_pce_microcode gswip3_pce_microcode[] = {
 	GSWIP3_MC_ENTRY(0x0000, 0x0000, 176, OUT_NONE,    0, INSTR,   FLAG_END,       0),
 	GSWIP3_MC_ENTRY(0x0000, 0x0000, 176, OUT_NONE,    0, INSTR,   FLAG_END,       0),
 	GSWIP3_MC_ENTRY(0x0000, 0x0000, 176, OUT_NONE,    0, INSTR,   FLAG_END,       0),
-	GSWIP3_MC_ENTRY(0x0000, 0x0000, 176, OUT_NONE,    0, INSTR,   FLAG_END,       0),
+	GSWIP3_MC_ENTRY(0x0000, 0x0000,   4, OUT_NONE,    0, INSTR,   FLAG_1STAG,     0),
 };
