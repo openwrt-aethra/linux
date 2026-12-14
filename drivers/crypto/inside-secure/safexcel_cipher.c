@@ -194,8 +194,8 @@ static void safexcel_aead_token(struct safexcel_cipher_ctx *ctx, u8 *iv,
 			cdesc->control_data.token[0] = (__force __le32)ctx->nonce;
 			/* Fixup flags byte */
 			*(__le32 *)cbcmaciv =
-				cpu_to_le32(ctx->nonce |
-					    ((assocadj > 0) << 6) |
+				(__force __le32)ctx->nonce |
+				cpu_to_le32(((assocadj > 0) << 6) |
 					    ((digestsize - 2) << 2));
 			/* 64 bit IV part */
 			memcpy(&cdesc->control_data.token[1], iv, 8);
@@ -394,7 +394,7 @@ static int safexcel_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
 	struct safexcel_crypto_priv *priv = ctx->base.priv;
 	struct crypto_authenc_keys keys;
 	struct crypto_aes_ctx aes;
-	int err = -EINVAL, i;
+	int err = -EINVAL;
 	const char *alg;
 
 	if (unlikely(crypto_authenc_extractkeys(&keys, key, len)))
@@ -437,15 +437,9 @@ static int safexcel_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
 		goto badkey;
 	}
 
-	if (priv->flags & EIP197_TRC_CACHE && ctx->base.ctxr_dma) {
-		for (i = 0; i < keys.enckeylen / sizeof(u32); i++) {
-			if (le32_to_cpu(ctx->key[i]) !=
-			    ((u32 *)keys.enckey)[i]) {
-				ctx->base.needs_inv = true;
-				break;
-			}
-		}
-	}
+	if (priv->flags & EIP197_TRC_CACHE && ctx->base.ctxr_dma &&
+	    memcmp(ctx->key, keys.enckey, keys.enckeylen))
+		ctx->base.needs_inv = true;
 
 	/* Auth key */
 	switch (ctx->hash_alg) {
@@ -477,8 +471,7 @@ static int safexcel_aead_setkey(struct crypto_aead *ctfm, const u8 *key,
 		goto badkey;
 
 	/* Now copy the keys into the context */
-	for (i = 0; i < keys.enckeylen / sizeof(u32); i++)
-		ctx->key[i] = cpu_to_le32(((u32 *)keys.enckey)[i]);
+	memcpy(ctx->key, keys.enckey, keys.enckeylen);
 	ctx->key_len = keys.enckeylen;
 
 	memzero_explicit(&keys, sizeof(keys));
@@ -2545,7 +2538,7 @@ static int safexcel_aead_gcm_setkey(struct crypto_aead *ctfm, const u8 *key,
 
 	if (priv->flags & EIP197_TRC_CACHE && ctx->base.ctxr_dma) {
 		for (i = 0; i < AES_BLOCK_SIZE / sizeof(u32); i++) {
-			if (be32_to_cpu(ctx->base.ipad.be[i]) != hashkey[i]) {
+			if (ctx->base.ipad.word[i] != swab32(hashkey[i])) {
 				ctx->base.needs_inv = true;
 				break;
 			}
@@ -2553,7 +2546,7 @@ static int safexcel_aead_gcm_setkey(struct crypto_aead *ctfm, const u8 *key,
 	}
 
 	for (i = 0; i < AES_BLOCK_SIZE / sizeof(u32); i++)
-		ctx->base.ipad.be[i] = cpu_to_be32(hashkey[i]);
+		ctx->base.ipad.word[i] = swab32(hashkey[i]);
 
 	memzero_explicit(hashkey, AES_BLOCK_SIZE);
 	memzero_explicit(&aes, sizeof(aes));
