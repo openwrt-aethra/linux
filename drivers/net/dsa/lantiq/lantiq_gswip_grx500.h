@@ -10,6 +10,11 @@ struct gswip_priv;
 
 #define GRX500_CPU_PORT			0
 #define GRX500_WAN_PORT			15
+/* After reset, the WAN port uses egress queue 30 for traffic class 0 and
+ * queue 31 for the other classes.
+ */
+#define GRX500_WAN_CPU_CLASS		1
+#define GRX500_WAN_CPU_QUEUE		BIT(31)
 
 /* VLANs and PPPoE sessions on the WAN port the routing engine can use. The
  * tables for PPPoE have 16 entries, but there are only 15 groups of sub-interface
@@ -28,8 +33,13 @@ struct gswip_priv;
 #define  GRX500_PMAC_TBL_CTRL_BAS	BIT(15)
 #define  GRX500_PMAC_TBL_CTRL_OPMOD_WR	BIT(5)
 #define  GRX500_PMAC_TBL_CTRL_ADDR	GENMASK(2, 0)
+#define   GRX500_PMAC_TBL_BPMAP		0
 #define   GRX500_PMAC_TBL_IGCFG		1
 #define   GRX500_PMAC_TBL_EGCFG		2
+
+/* PMAC backpressure table, one entry per DMA TX channel: the channel waits while
+ * one of these ingress ports (VAL0) or egress queues (VAL1, VAL2) is congested.
+ */
 
 /* PMAC ingress configuration table, one entry per DMA TX channel. VAL0..3
  * hold a default PMAC header, VAL4 selects which fields are taken from the
@@ -44,9 +54,19 @@ struct gswip_priv;
 #define GRX500_PMAC_IG_DEF_PMAP		BIT(6)
 #define GRX500_PMAC_IG_ERR_DISC		BIT(7)
 #define GRX500_PMAC_IG_ALL_DEF		GENMASK(7, 0)
-/* Port map enable, in VAL1 */
+/* Frames from the CPU: all but the port map */
+#define GRX500_PMAC_IG_CPU		(GRX500_PMAC_IG_PRESENT | \
+					 GRX500_PMAC_IG_DEF_SPPID | \
+					 GRX500_PMAC_IG_DEF_SUBIF | \
+					 GRX500_PMAC_IG_DEF_CLASS_EN | \
+					 GRX500_PMAC_IG_DEF_CLASS | \
+					 GRX500_PMAC_IG_ERR_DISC)
+/* Traffic class and port map enable, in VAL1 */
+#define GRX500_PMAC_IG_HDR_CLASS	GENMASK(11, 8)
 #define GRX500_PMAC_IG_HDR_PMAP_EN	BIT(7)
+#define GRX500_PMAC_IG_HDR_CLASS_EN	BIT(4)
 #define GRX500_PMAC_DMA_CHANNELS	16
+#define GRX500_PMAC_CPU_CHANNEL		0
 
 /* PMAC egress configuration table, addressed by destination port, traffic
  * class and the flow ID MSBs (when PMAC_CTRL_4.FLAGEN is clear).

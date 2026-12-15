@@ -31,6 +31,8 @@
 /* DMA controller registers */
 #define DMA_CTRL			0x10
 #define  DMA_CTRL_RST			BIT(0)
+/* A channel waits while the PMAC signals congestion for it */
+#define  DMA_CTRL_CH_FL			BIT(6)
 #define  DMA_CTRL_ENBE			BIT(9)
 #define  DMA_CTRL_MBRST_CNT		GENMASK(25, 16)
 #define  DMA_CTRL_PKTARB		BIT(31)
@@ -1011,6 +1013,7 @@ static int grx500_eth_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, err, "DMA RX reset failed\n");
 	err = grx500_dma_ctrl_init(eth, &eth->dma_tx,
 				   DMA_CTRL_PKTARB | DMA_CTRL_ENBE |
+				   DMA_CTRL_CH_FL |
 				   FIELD_PREP(DMA_CTRL_MBRST_CNT, 4));
 	if (err)
 		return dev_err_probe(dev, err, "DMA TX reset failed\n");

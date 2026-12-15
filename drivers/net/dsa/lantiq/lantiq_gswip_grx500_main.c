@@ -131,9 +131,7 @@ static int grx500_pmac_setup(struct gswip_priv *priv)
 	 * all-zero default header. Discard frames with errors.
 	 */
 	memset(val, 0, sizeof(val));
-	val[4] = GRX500_PMAC_IG_PRESENT | GRX500_PMAC_IG_DEF_SPPID |
-		 GRX500_PMAC_IG_DEF_SUBIF | GRX500_PMAC_IG_DEF_CLASS_EN |
-		 GRX500_PMAC_IG_DEF_CLASS | GRX500_PMAC_IG_ERR_DISC;
+	val[4] = GRX500_PMAC_IG_CPU;
 	for (ch = 0; ch < GRX500_PMAC_DMA_CHANNELS; ch++) {
 		err = grx500_pmac_tbl_write(priv, GRX500_PMAC_TBL_IGCFG, ch,
 					    val);
@@ -180,6 +178,22 @@ static int grx500_setup(struct dsa_switch *ds)
 /* The WAN port is wired to either the internal GPHY6 or the RGMII pads */
 static int grx500_r_setup(struct dsa_switch *ds)
 {
+	/* The DMA is faster than the WAN port, and a queue of the switch only
+	 * holds 64 kB. Let the frames of the CPU wait in memory instead of
+	 * dropping them. The LAN ports share a channel, where one slow port
+	 * would stop the others.
+	 *
+	 * Offloaded connections can keep their queue full all the time. Use a
+	 * separate queue for the CPU, so that its frames do not wait for them.
+	 */
+	const u16 bpmap[5] = {
+		0, lower_16_bits(GRX500_WAN_CPU_QUEUE),
+		upper_16_bits(GRX500_WAN_CPU_QUEUE)
+	};
+	const u16 igcfg[5] = {
+		0, FIELD_PREP(GRX500_PMAC_IG_HDR_CLASS, GRX500_WAN_CPU_CLASS) |
+		   GRX500_PMAC_IG_HDR_CLASS_EN, 0, 0, GRX500_PMAC_IG_CPU
+	};
 	struct dsa_port *dp = dsa_to_port(ds, GRX500_WAN_PORT);
 	struct gswip_priv *priv = ds->priv;
 	phy_interface_t interface;
@@ -208,7 +222,17 @@ static int grx500_r_setup(struct dsa_switch *ds)
 	if (err)
 		return err;
 
-	return grx500_setup(ds);
+	err = grx500_setup(ds);
+	if (err)
+		return err;
+
+	err = grx500_pmac_tbl_write(priv, GRX500_PMAC_TBL_IGCFG,
+				    GRX500_PMAC_CPU_CHANNEL, igcfg);
+	if (err)
+		return err;
+
+	return grx500_pmac_tbl_write(priv, GRX500_PMAC_TBL_BPMAP,
+				     GRX500_PMAC_CPU_CHANNEL, bpmap);
 }
 
 static void grx500_r_phylink_get_caps(struct dsa_switch *ds, int port,
