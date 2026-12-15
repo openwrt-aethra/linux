@@ -45,6 +45,7 @@
 #include <linux/rhashtable.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <net/cfg80211.h>
 #include <net/dsa.h>
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
@@ -167,12 +168,20 @@
 #define GRX500_SESS_VAL4_MAC_SA		GENMASK(15, 8)
 #define GRX500_SESS_VAL6_PPPOE		GENMASK(3, 0)
 #define GRX500_SESS_VAL7_NO_RTP		GENMASK(13, 8)
+#define GRX500_SESS_VAL8_FLOW_ID	GENMASK(15, 8)
+/* The two upper bits of the flow ID select the PMAC egress entry. Sessions to
+ * Wi-Fi use this value, which no other frame has.
+ */
+#define GRX500_FWD_FLOW_MSB		1
+#define GRX500_FWD_FLOW_ID		(GRX500_FWD_FLOW_MSB << 6)
+#define GRX500_SESS_VAL9_CLASS		GENMASK(11, 8)
 #define GRX500_SESS_VAL12_SRC		BIT(0)	/* modify the source */
 /* Add the PPPoE header to the packets to the WAN, remove it from the others */
 #define GRX500_SESS_VAL12_PPPOE		BIT(1)
 #define GRX500_SESS_VAL12_MODE		GENMASK(3, 2)
 #define  GRX500_SESS_MODE_ROUTE		1
 #define  GRX500_SESS_MODE_NAPT		3
+#define GRX500_SESS_VAL12_CLASS		BIT(9)	/* set the class */
 #define GRX500_SESS_VAL12_TTL		BIT(12)
 
 /* LAN port n uses channel n and port n of GSWIP-R. GSWIP-L has the ports 1 to
@@ -267,6 +276,12 @@ struct grx500_flow_spec {
 	u16 vlan;			/* on the WAN port, or 0 */
 	u16 pppoe;			/* session ID if "up", or 0 */
 	unsigned int mtu;
+	/* Wi-Fi device the packets go to (from the WAN) or come from (to the
+	 * WAN), whose port is GRX500_CPU_PORT. Held for the life of the flow:
+	 * the flow may be programmed only when its other direction comes.
+	 */
+	struct net_device *wifi;
+	netdevice_tracker wifi_tracker;
 };
 
 /* One direction of a connection */
@@ -285,6 +300,8 @@ struct grx500_flow {
 	int mtu;
 	int encap;
 	int router_mac;
+	bool router_mac_wan;
+	int wifi;			/* index in grx500_offload.wifi */
 
 	u32 count;
 	unsigned long last_used;
@@ -300,6 +317,11 @@ struct grx500_offload {
 	struct grx500_eth_link *up[GRX500_LAN_PORTS];
 	struct grx500_eth_link *down[GRX500_LAN_PORTS];
 	struct grx500_router_mac lan_mac[GRX500_NUM_ROUTER_MACS];
+	struct {
+		struct net_device *dev;
+		netdevice_tracker tracker;
+		unsigned int ref;
+	} wifi[GRX500_ETH_FWD_DEVS];
 	struct grx500_router_mac wan_mac[GRX500_NUM_ROUTER_MACS];
 
 	struct grx500_ip_tbl ip;
@@ -334,6 +356,72 @@ static const struct rhashtable_params grx500_flow_key_params = {
 	.key_len = offsetofend(struct grx500_flow_key, udp),
 	.automatic_shrinking = true,
 };
+
+/* Only an access point looks up the receiver of every frame and drops those
+ * for devices which are not connected to it
+ */
+static bool grx500_is_ap(const struct net_device *dev)
+{
+#if IS_ENABLED(CONFIG_CFG80211)
+	return dev->ieee80211_ptr &&
+	       dev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP;
+#else
+	return false;
+#endif
+}
+
+/* Wi-Fi devices get the frames of their sessions through the forwarding channel
+ * of the Ethernet driver, and the class tells which one
+ */
+static int grx500_wifi_get(struct grx500_offload *off, struct net_device *dev)
+{
+	struct net_device *conduit = dsa_port_to_conduit(dsa_to_port(off->wan->ds,
+							     GRX500_WAN_PORT));
+	int i, err, free = -ENOSPC;
+
+	/* Class 0 is what a frame without a mark has. It belongs to no device,
+	 * so that such a frame is dropped instead of sent to the wrong one.
+	 */
+	for (i = 1; i < GRX500_ETH_FWD_DEVS; i++) {
+		if (!off->wifi[i].ref) {
+			if (free < 0)
+				free = i;
+			continue;
+		}
+		if (off->wifi[i].dev == dev) {
+			off->wifi[i].ref++;
+			return i;
+		}
+	}
+	if (free < 0)
+		return free;
+
+	netdev_hold(dev, &off->wifi[free].tracker, GFP_KERNEL);
+	err = grx500_eth_fwd_set(conduit, free, dev);
+	if (err) {
+		netdev_put(dev, &off->wifi[free].tracker);
+		return err;
+	}
+	off->wifi[free].dev = dev;
+	off->wifi[free].ref = 1;
+
+	return free;
+}
+
+static void grx500_wifi_put(struct grx500_offload *off, int i)
+{
+	struct net_device *conduit;
+
+	if (i < 0 || --off->wifi[i].ref)
+		return;
+
+	conduit = dsa_port_to_conduit(dsa_to_port(off->wan->ds,
+						  GRX500_WAN_PORT));
+	/* Waits for the frames on their way to the device */
+	grx500_eth_fwd_set(conduit, i, NULL);
+	netdev_put(off->wifi[i].dev, &off->wifi[i].tracker);
+	off->wifi[i].dev = NULL;
+}
 
 static int grx500_tbl_wait(struct gswip_priv *priv, unsigned int ctrl)
 {
@@ -1002,6 +1090,7 @@ static int grx500_flow_parse_match(struct grx500_offload *off,
 	struct flow_match_ports ports;
 	struct flow_match_meta meta;
 	struct flow_match_vlan vlan;
+	struct net_device *in_dev;
 	struct dsa_port *dp;
 
 	/* Anything else is not supported */
@@ -1075,17 +1164,27 @@ static int grx500_flow_parse_match(struct grx500_offload *off,
 
 	flow_rule_match_meta(rule, &meta);
 	rcu_read_lock();
-	dp = grx500_find_port(off,
-			      dev_get_by_index_rcu(&init_net,
-						   meta.key->ingress_ifindex));
+	in_dev = dev_get_by_index_rcu(&init_net, meta.key->ingress_ifindex);
+	dp = grx500_find_port(off, in_dev);
+	/* Only the CPU sees these packets. The rule tells what the packets of
+	 * the other direction need.
+	 */
+	if (!dp && in_dev && grx500_is_ap(in_dev)) {
+		spec->wifi = in_dev;
+		netdev_hold(in_dev, &spec->wifi_tracker, GFP_ATOMIC);
+		spec->key.port = GRX500_CPU_PORT;
+		spec->up = true;
+	}
 	rcu_read_unlock();
-	if (!dp)
+	if (!dp && !spec->wifi)
 		return -EOPNOTSUPP;
 
-	spec->key.port = dp->index;
-	spec->up = grx500_is_lan(off, dp);
-	if (!spec->up && !grx500_is_wan(off, dp))
-		return -EOPNOTSUPP;
+	if (dp) {
+		spec->key.port = dp->index;
+		spec->up = grx500_is_lan(off, dp);
+		if (!spec->up && !grx500_is_wan(off, dp))
+			return -EOPNOTSUPP;
+	}
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
 		flow_rule_match_vlan(rule, &vlan);
@@ -1269,6 +1368,17 @@ static int grx500_flow_parse_action(struct grx500_offload *off,
 	    memchr_inv(spec->mac_mask, 0xff, sizeof(spec->mac_mask)))
 		return -EOPNOTSUPP;
 
+	if (!spec->up && grx500_is_ap(out_dev) &&
+	    dev_net(out_dev) == &init_net) {
+		spec->wifi = out_dev;
+		netdev_hold(out_dev, &spec->wifi_tracker, GFP_KERNEL);
+		spec->out = GRX500_CPU_PORT;
+		/* Linux forwards the larger ones */
+		spec->mtu = min_t(unsigned int, READ_ONCE(out_dev->mtu),
+				  GRX500_ETH_FWD_MTU);
+		goto check_nat;
+	}
+
 	/* Between the LAN ports and the WAN port only */
 	dp = grx500_find_port(off, out_dev);
 	if (!dp || !(spec->up ? grx500_is_wan(off, dp) :
@@ -1279,6 +1389,7 @@ static int grx500_flow_parse_action(struct grx500_offload *off,
 	if (spec->pppoe)
 		spec->mtu -= PPPOE_SES_HLEN;
 
+check_nat:
 	/* The engine modifies one side only */
 	if (grx500_spec_src_nat(spec) && grx500_spec_dst_nat(spec))
 		return -EOPNOTSUPP;
@@ -1295,8 +1406,10 @@ static void grx500_flow_unprogram(struct grx500_offload *off,
 		grx500_sess_del(off, flow->sess);
 	flow->sess = -1;
 
-	grx500_router_mac_put(off, flow->spec.up, flow->router_mac);
+	grx500_router_mac_put(off, flow->router_mac_wan, flow->router_mac);
 	flow->router_mac = -1;
+	grx500_wifi_put(off, flow->wifi);
+	flow->wifi = -1;
 	grx500_encap_put(off, flow->encap);
 	flow->encap = -1;
 	grx500_pae_tbl_put(off, &off->mtu, flow->mtu);
@@ -1363,9 +1476,19 @@ static int grx500_flow_program(struct grx500_offload *off,
 	if (up->vlan)
 		val[1] = FIELD_PREP(GRX500_SESS_VAL1_SUBIF_GROUP,
 				    GRX500_ENCAP_GROUP(flow->encap));
+	if (spec->wifi) {
+		flow->wifi = grx500_wifi_get(off, spec->wifi);
+		if (flow->wifi < 0)
+			return flow->wifi;
+		/* The flow ID selects the DMA channel, the class the device */
+		val[8] = FIELD_PREP(GRX500_SESS_VAL8_FLOW_ID,
+				    GRX500_FWD_FLOW_ID);
+		val[9] = FIELD_PREP(GRX500_SESS_VAL9_CLASS, flow->wifi);
+		val[12] |= GRX500_SESS_VAL12_CLASS;
+	}
 	if (up->pppoe) {
 		val[6] = FIELD_PREP(GRX500_SESS_VAL6_PPPOE, flow->encap);
-		val[12] = GRX500_SESS_VAL12_PPPOE;
+		val[12] |= GRX500_SESS_VAL12_PPPOE;
 	}
 	/* The packets from the LAN are not encapsulated yet */
 	ext_id = grx500_ext_id(fkey->port, spec->up ? -1 : flow->encap,
@@ -1407,9 +1530,23 @@ static int grx500_flow_program(struct grx500_offload *off,
 	 * destination address of those it receives there, which belong to the
 	 * other direction of the connection
 	 */
-	flow->router_mac = grx500_router_mac_get(off, spec->up, spec->out,
-						 spec->mac + ETH_ALEN,
-						 spec->up ? flow->encap : -1);
+	if (spec->wifi) {
+		/* There is no session for the other direction, which would add
+		 * the address of the router on the WAN port
+		 */
+		flow->router_mac_wan = true;
+		flow->router_mac = grx500_router_mac_get(off, true,
+							 GRX500_WAN_PORT,
+							 up->mac + ETH_ALEN,
+							 flow->encap);
+	} else {
+		flow->router_mac_wan = spec->up;
+		flow->router_mac = grx500_router_mac_get(off, spec->up,
+							 spec->out,
+							 spec->mac + ETH_ALEN,
+							 spec->up ? flow->encap :
+								    -1);
+	}
 
 	return min(flow->router_mac, 0);
 }
@@ -1463,8 +1600,16 @@ static int grx500_flow_pair(struct grx500_offload *off,
 		return -ENOSPC;
 
 	up = flow->spec.up ? &flow->spec : &reply->spec;
-	err = grx500_flow_program(off, flow, up);
-	err = err ?: grx500_flow_program(off, reply, up);
+	/* Only the packets from the WAN pass the routing engine on their way to
+	 * a Wi-Fi device. The CPU port removes no VLAN tag.
+	 */
+	if (up->wifi && up->vlan)
+		return -EOPNOTSUPP;
+	err = 0;
+	if (!flow->spec.wifi || !flow->spec.up)
+		err = grx500_flow_program(off, flow, up);
+	if (!err && (!reply->spec.wifi || !reply->spec.up))
+		err = grx500_flow_program(off, reply, up);
 	if (err) {
 		grx500_flow_unprogram(off, flow);
 		grx500_flow_unprogram(off, reply);
@@ -1474,6 +1619,12 @@ static int grx500_flow_pair(struct grx500_offload *off,
 	reply->reply = flow;
 
 	return 0;
+}
+
+static void grx500_flow_free(struct grx500_flow *flow)
+{
+	netdev_put(flow->spec.wifi, &flow->spec.wifi_tracker);
+	kfree(flow);
 }
 
 static void grx500_flow_remove(struct grx500_offload *off,
@@ -1488,7 +1639,7 @@ static void grx500_flow_remove(struct grx500_offload *off,
 			       grx500_flow_key_params);
 	rhashtable_remove_fast(&off->flows, &flow->node, grx500_flow_params);
 	list_del(&flow->list);
-	kfree(flow);
+	grx500_flow_free(flow);
 }
 
 static int grx500_flow_replace(struct grx500_block *block,
@@ -1509,6 +1660,7 @@ static int grx500_flow_replace(struct grx500_block *block,
 	flow->mtu = -1;
 	flow->encap = -1;
 	flow->router_mac = -1;
+	flow->wifi = -1;
 
 	err = grx500_flow_parse_match(off, f, &flow->spec);
 	if (err)
@@ -1538,7 +1690,7 @@ static int grx500_flow_replace(struct grx500_block *block,
 	return err;
 
 err_free:
-	kfree(flow);
+	grx500_flow_free(flow);
 	return err;
 }
 
@@ -1602,14 +1754,20 @@ static int grx500_flow_cb(enum tc_setup_type type, void *type_data,
 	}
 }
 
-static int grx500_eg_chan_set(struct gswip_priv *priv, int port, int tc_first,
-			      int tc_last, int chan)
+/* The DMA channel of the frames to a port, for a range of classes and for one
+ * upper part of the flow ID or (-1) all of them
+ */
+static int grx500_eg_chan_set_flow(struct gswip_priv *priv, int port,
+				   int tc_first, int tc_last, int flow_msb,
+				   int chan)
 {
 	const u16 val[5] = { 0, chan, GRX500_PMAC_EG_PMAC };
 	int tc, flow, err;
 
 	for (tc = tc_first; tc <= tc_last; tc++) {
 		for (flow = 0; flow < GRX500_NUM_FLOW_MSB; flow++) {
+			if (flow_msb >= 0 && flow != flow_msb)
+				continue;
 			err = grx500_pmac_tbl_write(priv, GRX500_PMAC_TBL_EGCFG,
 						    GRX500_PMAC_EG_ADDR(port,
 									tc,
@@ -1621,6 +1779,13 @@ static int grx500_eg_chan_set(struct gswip_priv *priv, int port, int tc_first,
 	}
 
 	return 0;
+}
+
+static int grx500_eg_chan_set(struct gswip_priv *priv, int port, int tc_first,
+			      int tc_last, int chan)
+{
+	return grx500_eg_chan_set_flow(priv, port, tc_first, tc_last, -1,
+				       chan);
 }
 
 static void grx500_link_stop(struct grx500_offload *off, int port)
@@ -1730,7 +1895,7 @@ static void grx500_offload_flow_free(void *ptr, void *arg)
 
 	list_del(&flow->list);
 	grx500_flow_unprogram(arg, flow);
-	kfree(flow);
+	grx500_flow_free(flow);
 }
 
 /* The WAN port adds the VLAN tag of the encapsulation of a session. The links
@@ -1809,6 +1974,8 @@ static void grx500_offload_stop(struct grx500_offload *off)
 	off->running = false;
 
 	/* Back to the software path before the sessions go away */
+	grx500_eg_chan_set_flow(off->wan, GRX500_CPU_PORT, 0,
+				GRX500_NUM_TC - 1, GRX500_FWD_FLOW_MSB, 0);
 	for (i = 0; i < GRX500_NUM_ROUTER_MACS; i++) {
 		if (off->lan_mac[i].ref)
 			grx500_router_mac_write(off, false,
@@ -1936,6 +2103,13 @@ static int grx500_offload_start(struct grx500_offload *off)
 			goto err_stop;
 	}
 	grx500_wan_process_tags(off, true);
+
+	/* The frames of the sessions to Wi-Fi devices */
+	err = grx500_eg_chan_set_flow(off->wan, GRX500_CPU_PORT, 0,
+				      GRX500_NUM_TC - 1, GRX500_FWD_FLOW_MSB,
+				      GRX500_ETH_FWD_CHAN);
+	if (err)
+		goto err_stop;
 
 	return 0;
 
