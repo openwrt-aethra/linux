@@ -19,6 +19,11 @@
 #include <linux/if_vlan.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/jhash.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/of.h>
@@ -98,8 +103,24 @@
 #define GRX500_ETH_LINK_PAGES		(GRX500_ETH_LINK_RING_SIZE / \
 					 GRX500_ETH_LINK_BUF_PER_PAGE)
 #define GRX500_ETH_RX_HEADROOM		(NET_SKB_PAD + NET_IP_ALIGN)
+/* The forwarded frames get the headers of the other device in front of the
+ * Ethernet header, in place of the PMAC header
+ */
+#define GRX500_ETH_FWD_HEADROOM		(128 + NET_IP_ALIGN)
+/* Frames and connections that are collected in a poll before they are sent */
+#define GRX500_ETH_GROUP_MAX		64
+#define GRX500_ETH_GROUPS		8
+#define GRX500_ETH_PMAC_HLEN		8
+#define GRX500_ETH_PMAC_CLASS		GENMASK(3, 0)	/* in byte 2 */
 #define GRX500_ETH_RX_BUF_SIZE		(PAGE_SIZE - GRX500_ETH_RX_HEADROOM - \
 					 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
+/* Every buffer has its whole size invalidated in the caches: no larger than the
+ * largest frame
+ */
+#define GRX500_ETH_FWD_BUF_SIZE		ALIGN(GRX500_ETH_PMAC_HLEN + \
+					      VLAN_ETH_HLEN + \
+					      GRX500_ETH_FWD_MTU + ETH_FCS_LEN, \
+					      GRX500_ETH_DMA_ALIGN)
 
 /* The descriptors are made of two 64 bit words, each stored as two 32 bit
  * words with the higher numbered one first.
@@ -141,6 +162,26 @@ struct grx500_eth_link {
 	dma_addr_t buf_dma[GRX500_ETH_LINK_PAGES];
 };
 
+/* A channel of frames to the CPU */
+struct grx500_eth_rx {
+	struct grx500_eth *eth;
+	unsigned int chan;
+	unsigned int headroom;
+	unsigned int buf_size;
+	bool fwd;		/* frames for the devices in fwd_dev[] */
+	struct sk_buff *group[GRX500_ETH_GROUPS];	/* by the hash */
+	struct grx500_eth_ring ring;
+	struct page *page[GRX500_ETH_RING_SIZE];
+	struct page_pool *page_pool;
+	struct napi_struct napi;
+};
+
+enum {
+	GRX500_ETH_RX_STACK,
+	GRX500_ETH_RX_FWD,
+	GRX500_ETH_NUM_RX,
+};
+
 struct grx500_eth {
 	struct net_device *ndev;
 	struct device *dev;
@@ -148,10 +189,8 @@ struct grx500_eth {
 	struct grx500_eth_dma dma_rx;
 	struct grx500_eth_dma dma_tx;
 
-	struct grx500_eth_ring rx_ring;
-	struct page *rx_page[GRX500_ETH_RING_SIZE];
-	struct page_pool *page_pool;
-	struct napi_struct rx_napi;
+	struct grx500_eth_rx rx[GRX500_ETH_NUM_RX];
+	struct net_device __rcu *fwd_dev[GRX500_ETH_FWD_DEVS];
 
 	struct grx500_eth_ring tx_ring;
 	struct grx500_eth_tx_buf tx_buf[GRX500_ETH_RING_SIZE];
@@ -219,16 +258,18 @@ static unsigned int grx500_eth_tx_free(struct grx500_eth_ring *ring)
 	return (READ_ONCE(ring->tail) - READ_ONCE(ring->head) - 1) % GRX500_ETH_RING_SIZE;
 }
 
-static bool grx500_eth_rx_pending(struct grx500_eth *eth)
+static bool grx500_eth_rx_pending(void *arg)
 {
-	struct grx500_eth_ring *ring = &eth->rx_ring;
+	struct grx500_eth_rx *rx = arg;
+	struct grx500_eth_ring *ring = &rx->ring;
 	u32 ctl = be32_to_cpu(READ_ONCE(ring->desc[ring->head].ctl));
 
 	return (ctl & (DESC_OWN | DESC_C)) == DESC_C;
 }
 
-static bool grx500_eth_tx_pending(struct grx500_eth *eth)
+static bool grx500_eth_tx_pending(void *arg)
 {
+	struct grx500_eth *eth = arg;
 	struct grx500_eth_ring *ring = &eth->tx_ring;
 
 	return ring->tail != READ_ONCE(ring->head) &&
@@ -240,16 +281,15 @@ static bool grx500_eth_tx_pending(struct grx500_eth *eth)
  * while it is masked are not latched in IRNCR. So clear the status, unmask,
  * and then check the ring for work that completed in between.
  */
-static void grx500_eth_napi_done(struct grx500_eth *eth,
-				 struct grx500_eth_dma *dma,
-				 struct napi_struct *napi,
-				 bool (*pending)(struct grx500_eth *eth))
+static void grx500_eth_napi_done(struct grx500_eth_dma *dma,
+				 unsigned int chan, struct napi_struct *napi,
+				 bool (*pending)(void *arg), void *arg)
 {
-	grx500_dma_chan_write(dma, GRX500_ETH_CHAN, DMA_CIS, DMA_CI_ALL);
-	grx500_dma_irq_enable(dma, GRX500_ETH_CHAN, true);
+	grx500_dma_chan_write(dma, chan, DMA_CIS, DMA_CI_ALL);
+	grx500_dma_irq_enable(dma, chan, true);
 
-	if (pending(eth) && napi_schedule_prep(napi)) {
-		grx500_dma_irq_enable(dma, GRX500_ETH_CHAN, false);
+	if (pending(arg) && napi_schedule_prep(napi)) {
+		grx500_dma_irq_enable(dma, chan, false);
 		__napi_schedule(napi);
 	}
 }
@@ -308,18 +348,18 @@ static int grx500_dma_chan_init(struct grx500_eth_dma *dma, unsigned int chan,
 	return 0;
 }
 
-static int grx500_eth_rx_refill_one(struct grx500_eth *eth, unsigned int i)
+static int grx500_eth_rx_refill_one(struct grx500_eth_rx *rx, unsigned int i)
 {
-	struct grx500_eth_desc *desc = &eth->rx_ring.desc[i];
+	struct grx500_eth_desc *desc = &rx->ring.desc[i];
 	struct page *page;
 	dma_addr_t addr;
 
-	page = page_pool_dev_alloc_pages(eth->page_pool);
+	page = page_pool_dev_alloc_pages(rx->page_pool);
 	if (!page)
 		return -ENOMEM;
 
-	eth->rx_page[i] = page;
-	addr = page_pool_get_dma_addr(page) + NET_SKB_PAD;
+	rx->page[i] = page;
+	addr = page_pool_get_dma_addr(page) + rx->headroom - NET_IP_ALIGN;
 
 	desc->dw0 = 0;
 	desc->dw1 = 0;
@@ -330,23 +370,259 @@ static int grx500_eth_rx_refill_one(struct grx500_eth *eth, unsigned int i)
 	dma_wmb();
 	desc->ctl = cpu_to_be32(DESC_OWN |
 				FIELD_PREP(DESC_BYTE_OFF, NET_IP_ALIGN) |
-				FIELD_PREP(DESC_LEN, GRX500_ETH_RX_BUF_SIZE));
+				FIELD_PREP(DESC_LEN, rx->buf_size));
 
 	return 0;
 }
 
+/* For the first frame of a group */
+struct grx500_group_cb {
+	struct sk_buff *last;
+	u16 hlen;	/* headers of IP and TCP or UDP */
+	u16 plen;	/* of the last frame */
+};
+
+#define GROUP_CB(skb) ((struct grx500_group_cb *)(skb)->cb)
+
+static void grx500_eth_group_send(struct sk_buff *skb)
+{
+	memset(skb->cb, 0, sizeof(struct grx500_group_cb));
+	if (!skb_has_frag_list(skb)) {
+		skb_shinfo(skb)->gso_size = 0;
+		skb_shinfo(skb)->gso_segs = 0;
+	}
+	dev_queue_xmit(skb);
+}
+
+/* The frames of one poll, like GRO with NETIF_F_GRO_FRAGLIST: every frame keeps
+ * its own headers and checksum.
+ */
+static void grx500_eth_group_flush(struct grx500_eth_rx *rx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rx->group); i++) {
+		if (!rx->group[i])
+			continue;
+		grx500_eth_group_send(rx->group[i]);
+		rx->group[i] = NULL;
+	}
+}
+
+/* The headers of IP and TCP or UDP, or 0 for a frame which is not for a group */
+static unsigned int grx500_eth_group_hlen(struct sk_buff *skb)
+{
+	unsigned int iplen, len = skb->len - ETH_HLEN;
+	const struct ipv6hdr *ip6h;
+	const struct iphdr *iph;
+	const struct tcphdr *th;
+	u8 proto;
+
+	if (skb->protocol == htons(ETH_P_IP)) {
+		if (len < sizeof(*iph) + sizeof(*th))
+			return 0;
+		iph = ip_hdr(skb);
+		if (iph->ihl != 5 || ntohs(iph->tot_len) != len)
+			return 0;
+		iplen = sizeof(*iph);
+		proto = iph->protocol;
+	} else if (skb->protocol == htons(ETH_P_IPV6)) {
+		if (len < sizeof(*ip6h) + sizeof(*th))
+			return 0;
+		ip6h = ipv6_hdr(skb);
+		if (ntohs(ip6h->payload_len) != len - sizeof(*ip6h))
+			return 0;
+		iplen = sizeof(*ip6h);
+		proto = ip6h->nexthdr;
+	} else {
+		return 0;
+	}
+
+	skb_set_transport_header(skb, ETH_HLEN + iplen);
+	if (proto == IPPROTO_UDP)
+		return iplen + sizeof(struct udphdr);
+	if (proto != IPPROTO_TCP)
+		return 0;
+
+	th = tcp_hdr(skb);
+	if (!th->ack || th->syn || th->fin || th->rst || th->urg ||
+	    th->doff < sizeof(*th) / 4)
+		return 0;
+
+	return iplen + __tcp_hdrlen(th);
+}
+
+static bool grx500_eth_group_same(const struct sk_buff *skb,
+				  const struct sk_buff *head)
+{
+	const struct ipv6hdr *ip6h, *ip6h2;
+	const struct iphdr *iph, *iph2;
+
+	/* The Ethernet header has the protocol */
+	if (skb->dev != head->dev || memcmp(skb->data, head->data, ETH_HLEN) ||
+	    *(u32 *)skb_transport_header(skb) !=
+	    *(u32 *)skb_transport_header(head))
+		return false;
+
+	if (skb->protocol == htons(ETH_P_IP)) {
+		iph = ip_hdr(skb);
+		iph2 = ip_hdr(head);
+		return iph->saddr == iph2->saddr && iph->daddr == iph2->daddr &&
+		       iph->protocol == iph2->protocol &&
+		       iph->tos == iph2->tos && iph->ttl == iph2->ttl &&
+		       iph->frag_off == iph2->frag_off;
+	}
+
+	ip6h = ipv6_hdr(skb);
+	ip6h2 = ipv6_hdr(head);
+	return !memcmp(&ip6h->saddr, &ip6h2->saddr, 2 * sizeof(ip6h->saddr)) &&
+	       *(u32 *)ip6h == *(u32 *)ip6h2 && ip6h->nexthdr == ip6h2->nexthdr &&
+	       ip6h->hop_limit == ip6h2->hop_limit;
+}
+
+static void grx500_eth_group(struct grx500_eth_rx *rx, struct sk_buff *skb)
+{
+	struct sk_buff *head, **slot;
+	unsigned int hlen, plen;
+
+	GROUP_CB(skb)->last = NULL;
+	slot = &rx->group[skb->hash % ARRAY_SIZE(rx->group)];
+	head = *slot;
+
+	hlen = grx500_eth_group_hlen(skb);
+	if (!hlen || ETH_HLEN + hlen >= skb->len) {
+		/* nothing may overtake the frames before it */
+		if (head) {
+			*slot = NULL;
+			grx500_eth_group_send(head);
+		}
+		grx500_eth_group_send(skb);
+		return;
+	}
+	plen = skb->len - ETH_HLEN - hlen;
+
+	/* Only the last frame of a group may be shorter */
+	if (head && GROUP_CB(head)->hlen == hlen &&
+	    GROUP_CB(head)->plen == skb_shinfo(head)->gso_size &&
+	    plen <= skb_shinfo(head)->gso_size &&
+	    skb_shinfo(head)->gso_segs < GRX500_ETH_GROUP_MAX &&
+	    head->len + plen < GSO_LEGACY_MAX_SIZE - MAX_HEADER &&
+	    grx500_eth_group_same(skb, head)) {
+		__skb_pull(skb, ETH_HLEN + hlen);
+		if (GROUP_CB(head)->last)
+			GROUP_CB(head)->last->next = skb;
+		else
+			skb_shinfo(head)->frag_list = skb;
+		GROUP_CB(head)->last = skb;
+		GROUP_CB(head)->plen = plen;
+		head->data_len += skb->len;
+		head->len += skb->len;
+		head->truesize += skb->truesize;
+		if (skb_shinfo(head)->gso_segs++ == 1) {
+			if (hlen == skb_transport_offset(head) - ETH_HLEN +
+			    sizeof(struct udphdr))
+				skb_shinfo(head)->gso_type = SKB_GSO_UDP_L4;
+			else if (head->protocol == htons(ETH_P_IP))
+				skb_shinfo(head)->gso_type = SKB_GSO_TCPV4;
+			else
+				skb_shinfo(head)->gso_type = SKB_GSO_TCPV6;
+			skb_shinfo(head)->gso_type |= SKB_GSO_FRAGLIST;
+			head->ip_summed = CHECKSUM_UNNECESSARY;
+		}
+		return;
+	}
+	if (head)
+		grx500_eth_group_send(head);
+
+	GROUP_CB(skb)->hlen = hlen;
+	GROUP_CB(skb)->plen = plen;
+	skb_shinfo(skb)->gso_size = plen;
+	skb_shinfo(skb)->gso_segs = 1;
+	*slot = skb;
+}
+
+/* The stack would dissect the frame again to find the flow. These are all TCP
+ * or UDP over IP, without IP options or fragments: the switch has matched the
+ * addresses and the ports.
+ */
+static void grx500_eth_fwd_hash(struct sk_buff *skb)
+{
+	static u32 seed __read_mostly;
+	const struct ipv6hdr *ip6h;
+	const struct iphdr *iph;
+	const __be32 *ports;
+	u32 hash;
+
+	net_get_random_once(&seed, sizeof(seed));
+
+	if (skb->protocol == htons(ETH_P_IP) &&
+	    skb_headlen(skb) >= ETH_HLEN + sizeof(*iph) + sizeof(*ports)) {
+		iph = ip_hdr(skb);
+		ports = (const __be32 *)(iph + 1);
+		hash = jhash_3words((__force u32)iph->saddr,
+				    (__force u32)iph->daddr,
+				    (__force u32)*ports, seed);
+	} else if (skb->protocol == htons(ETH_P_IPV6) &&
+		   skb_headlen(skb) >=
+		   ETH_HLEN + sizeof(*ip6h) + sizeof(*ports)) {
+		ip6h = ipv6_hdr(skb);
+		ports = (const __be32 *)(ip6h + 1);
+		hash = jhash2((const u32 *)&ip6h->saddr,
+			      2 * sizeof(ip6h->saddr) / sizeof(u32),
+			      seed ^ (__force u32)*ports);
+	} else {
+		return;
+	}
+
+	skb_set_hash(skb, hash, PKT_HASH_TYPE_L4);
+}
+
+/* Pass a frame of the forwarding channel to its device. The routing engine has
+ * done everything else: it only sends the frames of its sessions there.
+ */
+static void grx500_eth_fwd(struct grx500_eth_rx *rx, struct sk_buff *skb)
+{
+	struct grx500_eth *eth = rx->eth;
+	unsigned int idx = FIELD_GET(GRX500_ETH_PMAC_CLASS, skb->data[2]);
+	struct net_device *dev;
+
+	if (unlikely(skb->len < GRX500_ETH_PMAC_HLEN + ETH_HLEN))
+		goto drop;
+	__skb_pull(skb, GRX500_ETH_PMAC_HLEN);
+
+	dev = idx < GRX500_ETH_FWD_DEVS ? rcu_dereference(eth->fwd_dev[idx]) :
+					  NULL;
+	if (unlikely(!dev))
+		goto drop;
+
+	skb_reset_mac_header(skb);
+	skb_set_network_header(skb, ETH_HLEN);
+	skb->protocol = eth_hdr(skb)->h_proto;
+	skb->dev = dev;
+	grx500_eth_fwd_hash(skb);
+	grx500_eth_group(rx, skb);
+	return;
+
+drop:
+	dev_core_stats_rx_dropped_inc(eth->ndev);
+	kfree_skb(skb);
+}
+
 static int grx500_eth_rx_poll(struct napi_struct *napi, int budget)
 {
-	struct grx500_eth *eth = container_of(napi, struct grx500_eth,
-					      rx_napi);
-	struct grx500_eth_ring *ring = &eth->rx_ring;
+	struct grx500_eth_rx *rx = container_of(napi, struct grx500_eth_rx,
+						napi);
+	struct grx500_eth *eth = rx->eth;
+	struct grx500_eth_ring *ring = &rx->ring;
 	struct net_device *ndev = eth->ndev;
 	int done = 0;
 
+	/* The devices of the groups must stay until the end */
+	rcu_read_lock();
 	while (done < budget) {
 		unsigned int i = ring->head;
 		struct grx500_eth_desc *desc = &ring->desc[i];
-		struct page *page = eth->rx_page[i];
+		struct page *page = rx->page[i];
 		struct sk_buff *skb;
 		u32 ctl, len;
 
@@ -358,14 +634,14 @@ static int grx500_eth_rx_poll(struct napi_struct *napi, int budget)
 
 		len = FIELD_GET(DESC_LEN, ctl);
 
-		if (unlikely(grx500_eth_rx_refill_one(eth, i))) {
+		if (unlikely(grx500_eth_rx_refill_one(rx, i))) {
 			/* keep the old buffer, drop the frame */
 			dev_core_stats_rx_dropped_inc(ndev);
-			eth->rx_page[i] = page;
+			rx->page[i] = page;
 			dma_wmb();
 			desc->ctl = cpu_to_be32(DESC_OWN |
 					FIELD_PREP(DESC_BYTE_OFF, NET_IP_ALIGN) |
-					FIELD_PREP(DESC_LEN, GRX500_ETH_RX_BUF_SIZE));
+					FIELD_PREP(DESC_LEN, rx->buf_size));
 			goto next;
 		}
 
@@ -373,36 +649,45 @@ static int grx500_eth_rx_poll(struct napi_struct *napi, int budget)
 			     (DESC_SOP | DESC_EOP) || len < ETH_HLEN)) {
 			/* frames never span several buffers here */
 			DEV_STATS_INC(ndev, rx_errors);
-			page_pool_recycle_direct(eth->page_pool, page);
+			page_pool_recycle_direct(rx->page_pool, page);
 			goto next;
 		}
 
 		dma_sync_single_for_cpu(eth->dev,
 					page_pool_get_dma_addr(page) +
-					GRX500_ETH_RX_HEADROOM, len,
-					page_pool_get_dma_dir(eth->page_pool));
+					rx->headroom, len,
+					page_pool_get_dma_dir(rx->page_pool));
 
 		skb = napi_build_skb(page_address(page), PAGE_SIZE);
 		if (unlikely(!skb)) {
 			dev_core_stats_rx_dropped_inc(ndev);
-			page_pool_recycle_direct(eth->page_pool, page);
+			page_pool_recycle_direct(rx->page_pool, page);
 			goto next;
 		}
 		skb_mark_for_recycle(skb);
-		skb_reserve(skb, GRX500_ETH_RX_HEADROOM);
+		skb_reserve(skb, rx->headroom);
 		skb_put(skb, len);
-		skb->protocol = eth_type_trans(skb, ndev);
-
 		dev_sw_netstats_rx_add(ndev, len);
+
+		if (rx->fwd) {
+			grx500_eth_fwd(rx, skb);
+			goto next;
+		}
+
+		skb->protocol = eth_type_trans(skb, ndev);
 		napi_gro_receive(napi, skb);
 next:
 		ring->head = (i + 1) % GRX500_ETH_RING_SIZE;
 		done++;
 	}
 
+	if (rx->fwd)
+		grx500_eth_group_flush(rx);
+	rcu_read_unlock();
+
 	if (done < budget && napi_complete_done(napi, done))
-		grx500_eth_napi_done(eth, &eth->dma_rx, napi,
-				     grx500_eth_rx_pending);
+		grx500_eth_napi_done(&eth->dma_rx, rx->chan, napi,
+				     grx500_eth_rx_pending, rx);
 
 	return done;
 }
@@ -454,8 +739,8 @@ static int grx500_eth_tx_poll(struct napi_struct *napi, int budget)
 	 * A budget of 0 (netpoll) must not complete the NAPI.
 	 */
 	if (budget && napi_complete_done(napi, pkts))
-		grx500_eth_napi_done(eth, &eth->dma_tx, napi,
-				     grx500_eth_tx_pending);
+		grx500_eth_napi_done(&eth->dma_tx, GRX500_ETH_CHAN, napi,
+				     grx500_eth_tx_pending, eth);
 
 	return 0;
 }
@@ -610,77 +895,97 @@ err_drop:
 	return NETDEV_TX_OK;
 }
 
-static irqreturn_t grx500_eth_irq(int irq, void *data)
+/* Acknowledge first: the poll can run on another CPU, and finish there and
+ * unmask the interrupt before this function returns. A later write would then
+ * discard the next event, and there is no other one.
+ */
+static bool grx500_eth_irq_chan(struct grx500_eth_dma *dma, u32 pending,
+				unsigned int chan, struct napi_struct *napi)
 {
-	struct napi_struct *napi = data;
-	struct grx500_eth *eth = netdev_priv(napi->dev);
-	struct grx500_eth_dma *dma;
+	if (!(pending & BIT(chan)))
+		return false;
 
-	dma = napi == &eth->rx_napi ? &eth->dma_rx : &eth->dma_tx;
-
-	if (!(readl(dma->base + DMA_IRNCR) & BIT(GRX500_ETH_CHAN)))
-		return IRQ_NONE;
-
-	/* Acknowledge first: the poll can run on another CPU, and finish there
-	 * and unmask the interrupt before this function returns. A later write
-	 * would then discard the next event, and there is no other one.
-	 */
-	writel(BIT(GRX500_ETH_CHAN), dma->base + DMA_IRNCR);
+	writel(BIT(chan), dma->base + DMA_IRNCR);
 	if (napi_schedule_prep(napi)) {
-		grx500_dma_irq_enable(dma, GRX500_ETH_CHAN, false);
+		grx500_dma_irq_enable(dma, chan, false);
 		__napi_schedule(napi);
 	}
 
-	return IRQ_HANDLED;
+	return true;
 }
 
-static int grx500_eth_rx_ring_alloc(struct grx500_eth *eth)
+static irqreturn_t grx500_eth_rx_irq(int irq, void *data)
+{
+	struct grx500_eth *eth = data;
+	u32 pending = readl(eth->dma_rx.base + DMA_IRNCR);
+	bool handled = false;
+	unsigned int i;
+
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++)
+		handled |= grx500_eth_irq_chan(&eth->dma_rx, pending,
+					       eth->rx[i].chan,
+					       &eth->rx[i].napi);
+
+	return IRQ_RETVAL(handled);
+}
+
+static irqreturn_t grx500_eth_tx_irq(int irq, void *data)
+{
+	struct grx500_eth *eth = data;
+	u32 pending = readl(eth->dma_tx.base + DMA_IRNCR);
+
+	return IRQ_RETVAL(grx500_eth_irq_chan(&eth->dma_tx, pending,
+					      GRX500_ETH_CHAN,
+					      &eth->tx_napi));
+}
+
+static int grx500_eth_rx_ring_alloc(struct grx500_eth_rx *rx)
 {
 	struct page_pool_params pp = {
 		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
 		.order = 0,
 		.pool_size = GRX500_ETH_RING_SIZE,
 		.nid = NUMA_NO_NODE,
-		.dev = eth->dev,
-		.napi = &eth->rx_napi,
-		.netdev = eth->ndev,
+		.dev = rx->eth->dev,
+		.napi = &rx->napi,
+		.netdev = rx->eth->ndev,
 		.dma_dir = DMA_FROM_DEVICE,
-		.offset = GRX500_ETH_RX_HEADROOM,
-		.max_len = GRX500_ETH_RX_BUF_SIZE,
+		.offset = rx->headroom,
+		.max_len = rx->buf_size,
 	};
 	unsigned int i;
 	int err;
 
-	eth->page_pool = page_pool_create(&pp);
-	if (IS_ERR(eth->page_pool)) {
-		err = PTR_ERR(eth->page_pool);
-		eth->page_pool = NULL;
+	rx->page_pool = page_pool_create(&pp);
+	if (IS_ERR(rx->page_pool)) {
+		err = PTR_ERR(rx->page_pool);
+		rx->page_pool = NULL;
 		return err;
 	}
 
 	for (i = 0; i < GRX500_ETH_RING_SIZE; i++) {
-		err = grx500_eth_rx_refill_one(eth, i);
+		err = grx500_eth_rx_refill_one(rx, i);
 		if (err)
 			return err;
 	}
-	eth->rx_ring.head = 0;
+	rx->ring.head = 0;
 
 	return 0;
 }
 
-static void grx500_eth_rx_ring_free(struct grx500_eth *eth)
+static void grx500_eth_rx_ring_free(struct grx500_eth_rx *rx)
 {
 	unsigned int i;
 
 	for (i = 0; i < GRX500_ETH_RING_SIZE; i++) {
-		if (eth->rx_page[i])
-			page_pool_put_full_page(eth->page_pool,
-						eth->rx_page[i], false);
-		eth->rx_page[i] = NULL;
+		if (rx->page[i])
+			page_pool_put_full_page(rx->page_pool, rx->page[i],
+						false);
+		rx->page[i] = NULL;
 	}
-	if (eth->page_pool)
-		page_pool_destroy(eth->page_pool);
-	eth->page_pool = NULL;
+	if (rx->page_pool)
+		page_pool_destroy(rx->page_pool);
+	rx->page_pool = NULL;
 }
 
 static void grx500_eth_tx_ring_clean(struct grx500_eth *eth)
@@ -703,35 +1008,40 @@ static void grx500_eth_tx_ring_clean(struct grx500_eth *eth)
 static int grx500_eth_open(struct net_device *ndev)
 {
 	struct grx500_eth *eth = netdev_priv(ndev);
+	unsigned int i;
 	int err;
 
-	err = grx500_eth_rx_ring_alloc(eth);
-	if (err)
-		goto err_free;
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++) {
+		struct grx500_eth_rx *rx = &eth->rx[i];
+
+		err = grx500_eth_rx_ring_alloc(rx);
+		if (err)
+			goto err_free;
+		err = grx500_dma_chan_init(&eth->dma_rx, rx->chan,
+					   rx->ring.desc_dma,
+					   GRX500_ETH_RING_SIZE, 0);
+		if (err)
+			goto err_free;
+	}
 
 	memset(eth->tx_ring.desc, 0,
 	       GRX500_ETH_RING_SIZE * sizeof(*eth->tx_ring.desc));
 	eth->tx_ring.head = 0;
 	eth->tx_ring.tail = 0;
-
-	err = grx500_dma_chan_init(&eth->dma_rx, GRX500_ETH_CHAN,
-				   eth->rx_ring.desc_dma, GRX500_ETH_RING_SIZE,
-				   0);
-	if (err)
-		goto err_free;
 	err = grx500_dma_chan_init(&eth->dma_tx, GRX500_ETH_CHAN,
 				   eth->tx_ring.desc_dma, GRX500_ETH_RING_SIZE,
 				   DMA_CCTRL_DIR_TX);
 	if (err)
 		goto err_free;
 
-	napi_enable(&eth->rx_napi);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++) {
+		napi_enable(&eth->rx[i].napi);
+		grx500_dma_irq_enable(&eth->dma_rx, eth->rx[i].chan, true);
+		grx500_dma_chan_rmw(&eth->dma_rx, eth->rx[i].chan, DMA_CCTRL, 0,
+				    DMA_CCTRL_ON);
+	}
 	napi_enable(&eth->tx_napi);
-
-	grx500_dma_irq_enable(&eth->dma_rx, GRX500_ETH_CHAN, true);
 	grx500_dma_irq_enable(&eth->dma_tx, GRX500_ETH_CHAN, true);
-	grx500_dma_chan_rmw(&eth->dma_rx, GRX500_ETH_CHAN, DMA_CCTRL, 0,
-			    DMA_CCTRL_ON);
 	grx500_dma_chan_rmw(&eth->dma_tx, GRX500_ETH_CHAN, DMA_CCTRL, 0,
 			    DMA_CCTRL_ON);
 
@@ -741,7 +1051,8 @@ static int grx500_eth_open(struct net_device *ndev)
 	return 0;
 
 err_free:
-	grx500_eth_rx_ring_free(eth);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++)
+		grx500_eth_rx_ring_free(&eth->rx[i]);
 	return err;
 }
 
@@ -766,17 +1077,22 @@ static int grx500_eth_stop(struct net_device *ndev)
 {
 	struct grx500_eth *eth = netdev_priv(ndev);
 
+	unsigned int i;
+
 	netif_stop_queue(ndev);
 
 	/* A poll which completes unmasks its interrupt, wait for it first */
-	napi_disable(&eth->rx_napi);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++)
+		napi_disable(&eth->rx[i].napi);
 	napi_disable(&eth->tx_napi);
 
-	grx500_dma_chan_stop(eth, &eth->dma_rx, GRX500_ETH_CHAN);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++)
+		grx500_dma_chan_stop(eth, &eth->dma_rx, eth->rx[i].chan);
 	grx500_dma_chan_stop(eth, &eth->dma_tx, GRX500_ETH_CHAN);
 
 	grx500_eth_tx_ring_clean(eth);
-	grx500_eth_rx_ring_free(eth);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++)
+		grx500_eth_rx_ring_free(&eth->rx[i]);
 
 	return 0;
 }
@@ -869,7 +1185,8 @@ struct grx500_eth_link *grx500_eth_link_create(struct net_device *from,
 
 	if (from->netdev_ops != &grx500_eth_netdev_ops ||
 	    to->netdev_ops != &grx500_eth_netdev_ops || from == to ||
-	    chan == GRX500_ETH_CHAN || chan > FIELD_MAX(DMA_CCTRL_CLASS))
+	    chan == GRX500_ETH_CHAN || chan == GRX500_ETH_FWD_CHAN ||
+	    chan > FIELD_MAX(DMA_CCTRL_CLASS))
 		return ERR_PTR(-EINVAL);
 
 	link = kzalloc(sizeof(*link), GFP_KERNEL);
@@ -932,6 +1249,39 @@ void grx500_eth_link_destroy(struct grx500_eth_link *link)
 }
 EXPORT_SYMBOL_GPL(grx500_eth_link_destroy);
 
+/**
+ * grx500_eth_fwd_set - set a device for the frames of the forwarding channel
+ * @conduit: the device which receives the frames
+ * @idx: the class in the PMAC header of the frames, < GRX500_ETH_FWD_DEVS
+ * @dev: the device, or NULL
+ *
+ * The PMAC sends the frames which the switch puts on channel
+ * GRX500_ETH_FWD_CHAN with the PMAC header, and the class @idx in it, to
+ * @dev, as they are. The caller holds a reference of @dev until it calls this
+ * function again with NULL, which waits until the frames on their way to @dev
+ * have been passed on.
+ *
+ * Context: Process context.
+ * Return: 0 or a negative error code.
+ */
+int grx500_eth_fwd_set(struct net_device *conduit, unsigned int idx,
+		       struct net_device *dev)
+{
+	struct grx500_eth *eth;
+
+	if (conduit->netdev_ops != &grx500_eth_netdev_ops ||
+	    idx >= GRX500_ETH_FWD_DEVS)
+		return -EINVAL;
+
+	eth = netdev_priv(conduit);
+	rcu_assign_pointer(eth->fwd_dev[idx], dev);
+	if (!dev)
+		synchronize_net();
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(grx500_eth_fwd_set);
+
 static int grx500_eth_dma_probe(struct platform_device *pdev,
 				struct grx500_eth_dma *dma, const char *name)
 {
@@ -968,6 +1318,7 @@ static int grx500_eth_probe(struct platform_device *pdev)
 	struct net_device *ndev;
 	struct grx500_eth *eth;
 	struct clk *clk;
+	unsigned int i;
 	int err;
 
 	ndev = devm_alloc_etherdev(dev, sizeof(*eth));
@@ -996,9 +1347,6 @@ static int grx500_eth_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
-	err = grx500_eth_ring_alloc(eth, &eth->rx_ring);
-	if (err)
-		return err;
 	err = grx500_eth_ring_alloc(eth, &eth->tx_ring);
 	if (err)
 		return err;
@@ -1037,15 +1385,29 @@ static int grx500_eth_probe(struct platform_device *pdev)
 	if (err)
 		eth_hw_addr_random(ndev);
 
-	netif_napi_add(ndev, &eth->rx_napi, grx500_eth_rx_poll);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++) {
+		struct grx500_eth_rx *rx = &eth->rx[i];
+
+		rx->eth = eth;
+		rx->fwd = i == GRX500_ETH_RX_FWD;
+		rx->chan = rx->fwd ? GRX500_ETH_FWD_CHAN : GRX500_ETH_CHAN;
+		rx->headroom = rx->fwd ? GRX500_ETH_FWD_HEADROOM :
+					 GRX500_ETH_RX_HEADROOM;
+		rx->buf_size = rx->fwd ? GRX500_ETH_FWD_BUF_SIZE :
+					 GRX500_ETH_RX_BUF_SIZE;
+		err = grx500_eth_ring_alloc(eth, &rx->ring);
+		if (err)
+			return err;
+		netif_napi_add(ndev, &rx->napi, grx500_eth_rx_poll);
+	}
 	netif_napi_add_tx(ndev, &eth->tx_napi, grx500_eth_tx_poll);
 
-	err = devm_request_irq(dev, eth->dma_rx.irq, grx500_eth_irq, 0,
-			       eth->dma_rx.irq_name, &eth->rx_napi);
+	err = devm_request_irq(dev, eth->dma_rx.irq, grx500_eth_rx_irq, 0,
+			       eth->dma_rx.irq_name, eth);
 	if (err)
 		goto err_napi;
-	err = devm_request_irq(dev, eth->dma_tx.irq, grx500_eth_irq, 0,
-			       eth->dma_tx.irq_name, &eth->tx_napi);
+	err = devm_request_irq(dev, eth->dma_tx.irq, grx500_eth_tx_irq, 0,
+			       eth->dma_tx.irq_name, eth);
 	if (err)
 		goto err_napi;
 
@@ -1059,7 +1421,8 @@ static int grx500_eth_probe(struct platform_device *pdev)
 
 err_napi:
 	netif_napi_del(&eth->tx_napi);
-	netif_napi_del(&eth->rx_napi);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++)
+		netif_napi_del(&eth->rx[i].napi);
 	return err;
 }
 
@@ -1067,9 +1430,12 @@ static void grx500_eth_remove(struct platform_device *pdev)
 {
 	struct grx500_eth *eth = platform_get_drvdata(pdev);
 
+	unsigned int i;
+
 	unregister_netdev(eth->ndev);
 	netif_napi_del(&eth->tx_napi);
-	netif_napi_del(&eth->rx_napi);
+	for (i = 0; i < GRX500_ETH_NUM_RX; i++)
+		netif_napi_del(&eth->rx[i].napi);
 	writel(DMA_CTRL_RST, eth->dma_rx.base + DMA_CTRL);
 	writel(DMA_CTRL_RST, eth->dma_tx.base + DMA_CTRL);
 }
