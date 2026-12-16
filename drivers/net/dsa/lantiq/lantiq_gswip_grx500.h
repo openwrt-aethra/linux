@@ -10,11 +10,19 @@ struct gswip_priv;
 
 #define GRX500_CPU_PORT			0
 #define GRX500_WAN_PORT			15
-/* After reset, the WAN port uses egress queue 30 for traffic class 0 and
- * queue 31 for the other classes.
+/* Traffic classes on the WAN port, each with an egress queue. After reset, the
+ * port only has the last two queues. The others belong to port 14, which does
+ * not exist.
  */
-#define GRX500_WAN_CPU_CLASS		1
-#define GRX500_WAN_CPU_QUEUE		BIT(31)
+enum grx500_wan_class {
+	GRX500_WAN_BEST_EFFORT,
+	GRX500_WAN_CPU,			/* all frames of the CPU */
+	GRX500_WAN_BACKGROUND,
+	GRX500_WAN_PRIORITY,
+	GRX500_WAN_CLASSES
+};
+
+#define GRX500_WAN_QUEUE(class)		(28 + ((class) ^ 2))
 
 /* VLANs and PPPoE sessions on the WAN port the routing engine can use. The
  * tables for PPPoE have 16 entries, but there are only 15 groups of sub-interface
@@ -105,6 +113,7 @@ int grx500_pmac_tbl_write(struct gswip_priv *priv, unsigned int table,
 			  unsigned int addr, const u16 *val);
 
 int grx500_setup_ft(void *type_data);
+int grx500_wan_queues_setup(struct gswip_priv *priv);
 void grx500_port_vlan_filtering(struct dsa_switch *ds, int port,
 				bool vlan_filtering);
 void grx500_offload_add_switch(struct gswip_priv *priv, bool wan);

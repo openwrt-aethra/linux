@@ -190,11 +190,11 @@ static int grx500_r_setup(struct dsa_switch *ds)
 	 * separate queue for the CPU, so that its frames do not wait for them.
 	 */
 	const u16 bpmap[5] = {
-		0, lower_16_bits(GRX500_WAN_CPU_QUEUE),
-		upper_16_bits(GRX500_WAN_CPU_QUEUE)
+		0, lower_16_bits(BIT(GRX500_WAN_QUEUE(GRX500_WAN_CPU))),
+		upper_16_bits(BIT(GRX500_WAN_QUEUE(GRX500_WAN_CPU)))
 	};
 	const u16 igcfg[5] = {
-		0, FIELD_PREP(GRX500_PMAC_IG_HDR_CLASS, GRX500_WAN_CPU_CLASS) |
+		0, FIELD_PREP(GRX500_PMAC_IG_HDR_CLASS, GRX500_WAN_CPU) |
 		   GRX500_PMAC_IG_HDR_CLASS_EN, 0, 0, GRX500_PMAC_IG_CPU
 	};
 	struct dsa_port *dp = dsa_to_port(ds, GRX500_WAN_PORT);
@@ -226,6 +226,10 @@ static int grx500_r_setup(struct dsa_switch *ds)
 		return err;
 
 	err = grx500_setup(ds);
+	if (err)
+		return err;
+
+	err = grx500_wan_queues_setup(priv);
 	if (err)
 		return err;
 
@@ -321,7 +325,7 @@ static int grx500_setup_tbf(struct dsa_switch *ds, int port,
 	const struct tc_tbf_qopt_offload_replace_params *p;
 	struct gswip_priv *priv = ds->priv;
 	struct regmap *map = priv->gswip;
-	unsigned int ibs, exp, mant, queues, i;
+	unsigned int ibs, exp, mant, queue, queues, i;
 	u32 burst, assign = 0;
 	int err;
 
@@ -356,8 +360,14 @@ static int grx500_setup_tbf(struct dsa_switch *ds, int port,
 	}
 
 	queues = GRX500_NUM_QUEUES / roundup_pow_of_two(ds->num_ports);
+	queue = port * queues;
+	if (port == GRX500_WAN_PORT) {
+		queues = GRX500_WAN_CLASSES;
+		queue = GRX500_NUM_QUEUES - queues;
+	}
+
 	for (i = 0; i < queues; i++)
-		regmap_write(map, GRX500_PQM_RS(port * queues + i), assign);
+		regmap_write(map, GRX500_PQM_RS(queue + i), assign);
 	if (!assign)
 		regmap_write(map, GRX500_RS_CTRL(port), 0);
 

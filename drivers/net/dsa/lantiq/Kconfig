@@ -19,6 +19,7 @@ config NET_DSA_LANTIQ_GSWIP_GRX500
 	select NET_DSA_TAG_GSWIP3
 	select CRC_ITU_T
 	select NET_DSA_LANTIQ_COMMON
+	select NET_IEEE8021Q_HELPERS
 	select REGMAP_MMIO
 	help
 	  This enables support for the GSWIP 3.0 switches of the Intel GRX350

@@ -47,7 +47,9 @@
 #include <linux/vmalloc.h>
 #include <net/cfg80211.h>
 #include <net/dsa.h>
+#include <net/dscp.h>
 #include <net/flow_offload.h>
+#include <net/ieee8021q.h>
 #include <net/pkt_cls.h>
 
 #include "lantiq_gswip.h"
@@ -64,7 +66,9 @@
 /* PCE tables */
 #define GRX500_PCE_ACTIVE_VLAN		GSWIP_TABLE_ACTIVE_VLAN
 #define GRX500_PCE_PPPOE		0x03
+#define GRX500_PCE_DSCP			0x0a
 #define GRX500_PCE_RULE			0x0f
+#define GRX500_PCE_QUEUE_MAP		0x11
 #define GRX500_PCE_MAC_DA		0x16
 #define GRX500_PCE_PARSER_FLAGS		0x18
 #define GRX500_PCE_EG_VLAN		0x1e
@@ -102,6 +106,12 @@
 #define GRX500_RULE_KEY12_FLAGS_MSB	GENMASK(15, 8)
 #define GRX500_FLAGS_ANY		0xff
 #define GRX500_RULE_KEY14_ANY_SUBIF	GENMASK(4, 0)
+/* Tables of the buffer manager */
+#define GRX500_BM_WEIGHT		0x08
+#define GRX500_BM_WEIGHT_DEFAULT	0x1800	/* reset value */
+#define GRX500_BM_QUEUE_PORT		0x0e
+#define GRX500_BM_QUEUE_PORT_WAN	0x0f17	/* reset value of queue 31 */
+
 /* Flow rule action */
 #define GRX500_RULE_VAL0_CLASS_EN	BIT(2)
 #define GRX500_RULE_VAL0_CLASS_ALT	BIT(14)
@@ -473,6 +483,76 @@ static int grx500_pce_write(struct gswip_priv *priv, unsigned int table,
 	return grx500_tbl_write(priv, GSWIP_PCE_TBL_CTRL,
 				table | GSWIP_PCE_TBL_CTRL_OPMOD_ADWR,
 				index, key, val, valid);
+}
+
+static int grx500_bm_write(struct gswip_priv *priv, unsigned int table,
+			   unsigned int index, u16 val)
+{
+	u32 ctrl;
+
+	regmap_write(priv->gswip, GSWIP_BM_RAM_ADDR, index);
+	regmap_write(priv->gswip, GSWIP_BM_RAM_VAL(0), val);
+	regmap_write(priv->gswip, GSWIP_BM_RAM_CTRL,
+		     table | GSWIP_BM_RAM_CTRL_OPMOD | GSWIP_BM_RAM_CTRL_BAS);
+
+	return regmap_read_poll_timeout(priv->gswip, GSWIP_BM_RAM_CTRL, ctrl,
+					!(ctrl & GSWIP_BM_RAM_CTRL_BAS),
+					20, 50000);
+}
+
+/* Give the WAN port a queue for each class, and offloaded packets a class by
+ * their DSCP. Nothing stops a host from marking all that it sends. So there is
+ * no strict priority: every queue keeps its share of the port, and packets do
+ * not wait in a queue that uses less than its share.
+ */
+int grx500_wan_queues_setup(struct gswip_priv *priv)
+{
+	static const u16 weight[GRX500_WAN_CLASSES] = {
+		[GRX500_WAN_BEST_EFFORT] = GRX500_BM_WEIGHT_DEFAULT,
+		[GRX500_WAN_CPU]	 = GRX500_BM_WEIGHT_DEFAULT,
+		[GRX500_WAN_BACKGROUND]	 = GRX500_BM_WEIGHT_DEFAULT / 8,
+		[GRX500_WAN_PRIORITY]	 = GRX500_BM_WEIGHT_DEFAULT,
+	};
+	u16 val[GRX500_TBL_WORDS] = {};
+	int class, dscp, err;
+
+	for (class = 0; class < GRX500_WAN_CLASSES; class++) {
+		unsigned int queue = GRX500_WAN_QUEUE(class);
+
+		err = grx500_bm_write(priv, GRX500_BM_QUEUE_PORT, queue,
+				      GRX500_BM_QUEUE_PORT_WAN);
+		if (err)
+			return err;
+
+		err = grx500_bm_write(priv, GRX500_BM_WEIGHT, queue,
+				      weight[class]);
+		if (err)
+			return err;
+
+		val[0] = queue;
+		err = grx500_pce_write(priv, GRX500_PCE_QUEUE_MAP,
+				       GRX500_WAN_PORT << 4 | class, NULL, val,
+				       false);
+		if (err)
+			return err;
+	}
+
+	for (dscp = 0; dscp < DSCP_MAX; dscp++) {
+		int tt = ietf_dscp_to_ieee8021q_tt(dscp);
+
+		if (tt < 0)
+			return tt;
+
+		val[0] = tt == IEEE8021Q_TT_BK ? GRX500_WAN_BACKGROUND :
+			 tt >= IEEE8021Q_TT_VI ? GRX500_WAN_PRIORITY :
+						 GRX500_WAN_BEST_EFFORT;
+		err = grx500_pce_write(priv, GRX500_PCE_DSCP, dscp, NULL, val,
+				       false);
+		if (err)
+			return err;
+	}
+
+	return 0;
 }
 
 static int grx500_pae_write(struct gswip_priv *priv, unsigned int table,
@@ -1863,6 +1943,11 @@ static int grx500_link_start(struct grx500_offload *off, struct dsa_port *lan)
 	 */
 	regmap_write(map, GSWIP_PCE_DEFPVID(port), port + 1);
 	regmap_write(map, GSWIP_BM_PCFGp(port), GSWIP_BM_PCFG_CNTEN);
+	/* Uploads can have a priority on the WAN port */
+	regmap_update_bits(map, GSWIP_PCE_PCTRL_2p(port),
+			   GSWIP_PCE_PCTRL_2_DSCP,
+			   FIELD_PREP(GSWIP_PCE_PCTRL_2_DSCP,
+				      GSWIP_PCE_PCTRL_2_DSCP_FIRST));
 	err = grx500_eg_chan_set(off->wan, port, 0, GRX500_NUM_TC - 1, port);
 	if (err)
 		return err;

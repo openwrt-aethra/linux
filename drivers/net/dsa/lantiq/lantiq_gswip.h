@@ -163,6 +163,9 @@
 #define  GSWIP_PCE_PCTRL_0_PSTATE_FORWARDING	0x7
 #define  GSWIP_PCE_PCTRL_0_PSTATE_MASK	GENMASK(2, 0)
 /* Ethernet Switch PCE Port Control Register 3 */
+#define GSWIP_PCE_PCTRL_2p(p)		(0x482 + ((p) * 0xA))
+#define  GSWIP_PCE_PCTRL_2_DSCP		GENMASK(6, 5)	/* DSCP to class */
+#define  GSWIP_PCE_PCTRL_2_DSCP_FIRST	2
 #define GSWIP_PCE_PCTRL_3p(p)		(0x483 + ((p) * 0xA))
 #define  GSWIP_PCE_PCTRL_3_LNDIS	BIT(15)  /* Learning Disable */
 #define GSWIP_PCE_VCTRL(p)		(0x485 + ((p) * 0xA))
