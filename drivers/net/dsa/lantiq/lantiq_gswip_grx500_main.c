@@ -14,6 +14,8 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/log2.h>
+#include <linux/math64.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -24,6 +26,7 @@
 #include <linux/reset.h>
 
 #include <net/dsa.h>
+#include <net/pkt_cls.h>
 
 #include "lantiq_gswip.h"
 #include "lantiq_gswip3_pce.h"
@@ -269,6 +272,109 @@ static void grx500_phylink_get_caps(struct dsa_switch *ds, int port,
 
 	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
 		MAC_10 | MAC_100 | MAC_1000;
+}
+
+/* Find the fastest setting that does not exceed the rate in bytes per second */
+static int grx500_shaper_rate(u64 rate, unsigned int *ibs, unsigned int *exp,
+			      unsigned int *mant)
+{
+	static const u8 ibs_bytes[] = { 8, 32, 64, 96 };
+	u64 best = 0;
+	int i;
+
+	if (!rate)
+		return -ERANGE;
+
+	for (i = 0; i < ARRAY_SIZE(ibs_bytes); i++) {
+		u32 credit = ibs_bytes[i] * GRX500_RS_TICK_HZ;
+		u64 ticks = DIV64_U64_ROUND_UP(credit, rate);
+		unsigned int e = 0;
+		u64 real;
+
+		while (ticks > (GRX500_RS_CIR_MANT_MAX + 1) << e &&
+		       e < GRX500_RS_CIR_EXP_MAX)
+			e++;
+
+		ticks = DIV_ROUND_UP_ULL(ticks, 1 << e);
+		if (ticks > GRX500_RS_CIR_MANT_MAX + 1)
+			continue;
+
+		real = div_u64(credit, ticks << e);
+		if (real <= best)
+			continue;
+
+		best = real;
+		*ibs = i;
+		*exp = e;
+		*mant = ticks - 1;
+	}
+
+	return best ? 0 : -ERANGE;
+}
+
+/* Limit the rate of a port, for frames of the CPU and of offloaded flows. Each
+ * port has a shaper, which its queues share.
+ */
+static int grx500_setup_tbf(struct dsa_switch *ds, int port,
+			    struct tc_tbf_qopt_offload *qopt)
+{
+	const struct tc_tbf_qopt_offload_replace_params *p;
+	struct gswip_priv *priv = ds->priv;
+	struct regmap *map = priv->gswip;
+	unsigned int ibs, exp, mant, queues, i;
+	u32 burst, assign = 0;
+	int err;
+
+	if (qopt->parent != TC_H_ROOT)
+		return -EOPNOTSUPP;
+
+	switch (qopt->command) {
+	case TC_TBF_REPLACE:
+		p = &qopt->replace_params;
+		err = grx500_shaper_rate(p->rate.rate_bytes_ps, &ibs, &exp,
+					 &mant);
+		if (err) {
+			NL_SET_ERR_MSG_MOD(qopt->extack,
+					   "Rate too low for the hardware");
+			return err;
+		}
+
+		burst = DIV_ROUND_UP(p->max_size, GRX500_RS_CBS_UNIT);
+		regmap_write(map, GRX500_RS_CBS(port),
+			     min_t(u32, burst, GRX500_RS_CBS_MAX));
+		regmap_write(map, GRX500_RS_CIR_EXP(port), exp);
+		regmap_write(map, GRX500_RS_CIR_MANT(port), mant);
+		regmap_write(map, GRX500_RS_IBS(port), ibs);
+		regmap_write(map, GRX500_RS_CTRL(port), GRX500_RS_CTRL_EN);
+		assign = GRX500_PQM_RS_EN1 |
+			 FIELD_PREP(GRX500_PQM_RS_RS1, port);
+		break;
+	case TC_TBF_DESTROY:
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	queues = GRX500_NUM_QUEUES / roundup_pow_of_two(ds->num_ports);
+	for (i = 0; i < queues; i++)
+		regmap_write(map, GRX500_PQM_RS(port * queues + i), assign);
+	if (!assign)
+		regmap_write(map, GRX500_RS_CTRL(port), 0);
+
+	return 0;
+}
+
+static int grx500_port_setup_tc(struct dsa_switch *ds, int port,
+				enum tc_setup_type type, void *type_data)
+{
+	switch (type) {
+	case TC_SETUP_FT:
+		return grx500_setup_ft(type_data);
+	case TC_SETUP_QDISC_TBF:
+		return grx500_setup_tbf(ds, port, type_data);
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 /* All GPHYs run the same firmware image, from a single copy in memory. */

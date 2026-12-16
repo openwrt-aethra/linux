@@ -2208,12 +2208,8 @@ static int grx500_setup_ft_block(struct grx500_offload *off,
 	}
 }
 
-int grx500_port_setup_tc(struct dsa_switch *ds, int port,
-			 enum tc_setup_type type, void *type_data)
+int grx500_setup_ft(void *type_data)
 {
-	if (type != TC_SETUP_FT)
-		return -EOPNOTSUPP;
-
 	return grx500_setup_ft_block(&grx500_offload, type_data);
 }
 

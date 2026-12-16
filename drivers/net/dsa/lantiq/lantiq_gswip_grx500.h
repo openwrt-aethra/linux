@@ -22,6 +22,31 @@ struct gswip_priv;
  */
 #define GRX500_ENCAPS			15
 
+/* Egress queues. After reset, they are divided evenly among the 8 ports of
+ * GSWIP-L or the 16 ports of GSWIP-R.
+ */
+#define GRX500_NUM_QUEUES		32
+
+/* Rate shaper of an egress queue */
+#define GRX500_PQM_RS(queue)		(0x101 + (queue) * 2)
+#define  GRX500_PQM_RS_EN1		BIT(7)
+#define  GRX500_PQM_RS_RS1		GENMASK(3, 0)
+
+/* Rate shapers. They add 8, 32, 64 or 96 bytes of credit (IBS 0 to 3) every
+ * (MANT + 1) * 2^EXP * 40 ns, up to CBS * 64 bytes.
+ */
+#define GRX500_RS_CTRL(n)		(0x140 + (n) * 5)
+#define  GRX500_RS_CTRL_EN		BIT(0)
+#define GRX500_RS_CBS(n)		(0x141 + (n) * 5)
+#define  GRX500_RS_CBS_MAX		GENMASK(9, 0)
+#define  GRX500_RS_CBS_UNIT		64
+#define GRX500_RS_IBS(n)		(0x142 + (n) * 5)
+#define GRX500_RS_CIR_EXP(n)		(0x143 + (n) * 5)
+#define  GRX500_RS_CIR_EXP_MAX		15
+#define GRX500_RS_CIR_MANT(n)		(0x144 + (n) * 5)
+#define  GRX500_RS_CIR_MANT_MAX		GENMASK(9, 0)
+#define GRX500_RS_TICK_HZ		25000000U
+
 /* PMAC registers, in the switch register range */
 #define GRX500_PMAC_CTRL_0		0xd03
 #define  GRX500_PMAC_CTRL_0_PADEN	BIT(8)
@@ -79,8 +104,7 @@ struct gswip_priv;
 int grx500_pmac_tbl_write(struct gswip_priv *priv, unsigned int table,
 			  unsigned int addr, const u16 *val);
 
-int grx500_port_setup_tc(struct dsa_switch *ds, int port,
-			 enum tc_setup_type type, void *type_data);
+int grx500_setup_ft(void *type_data);
 void grx500_port_vlan_filtering(struct dsa_switch *ds, int port,
 				bool vlan_filtering);
 void grx500_offload_add_switch(struct gswip_priv *priv, bool wan);
