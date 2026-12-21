@@ -859,10 +859,8 @@ static int intel_sso_led_probe(struct platform_device *pdev)
 	priv->clocks[1].id = "fpid";
 
 	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(priv->clocks), priv->clocks);
-	if (ret) {
-		dev_err(dev, "Getting clocks failed!\n");
-		return ret;
-	}
+	if (ret)
+		return dev_err_probe(dev, ret, "Getting clocks failed!\n");
 
 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(priv->clocks), priv->clocks);
 	if (ret) {
