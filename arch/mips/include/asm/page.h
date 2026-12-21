@@ -167,7 +167,7 @@ static inline unsigned long ___pa(unsigned long x)
 		 * handle either case by masking out the desired bits using
 		 * CPHYSADDR.
 		 */
-		return CPHYSADDR(x);
+		return CPHYSADDR(x) + CAC_PHYS_OFFSET;
 	}
 
 	/*

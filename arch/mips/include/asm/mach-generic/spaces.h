@@ -31,6 +31,13 @@
 
 #ifdef CONFIG_32BIT
 #define CAC_BASE		_AC(0x80000000, UL)
+/*
+ * Where the memory at CAC_BASE really is, if kseg0 and kseg1 only reach an
+ * alias of it.
+ */
+#ifndef CAC_PHYS_OFFSET
+#define CAC_PHYS_OFFSET		_AC(0, UL)
+#endif
 #ifndef IO_BASE
 #define IO_BASE			_AC(0xa0000000, UL)
 #endif
