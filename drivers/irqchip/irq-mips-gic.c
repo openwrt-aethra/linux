@@ -19,6 +19,7 @@
 #include <linux/irqchip.h>
 #include <linux/irqdomain.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/percpu.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
@@ -1030,3 +1031,15 @@ static int __init gic_of_init(struct device_node *node,
 				 gic_cpu_startup, NULL);
 }
 IRQCHIP_DECLARE(mips_gic, "mti,gic", gic_of_init);
+
+/* No device is created for an interrupt controller and what is in its node */
+static int __init gic_populate_children(void)
+{
+	struct device_node *np;
+
+	for_each_compatible_node(np, NULL, "mti,gic")
+		of_platform_populate(np, NULL, NULL, NULL);
+
+	return 0;
+}
+device_initcall(gic_populate_children);
