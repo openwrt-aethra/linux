@@ -430,6 +430,9 @@ static int eqbr_pinconf_get(struct pinctrl_dev *pctldev, unsigned int pin,
 	case PIN_CONFIG_DRIVE_OPEN_DRAIN:
 		val = !!(readl(mem + REG_OD) & BIT(offset));
 		break;
+	case PIN_CONFIG_DRIVE_PUSH_PULL:
+		val = !(readl(mem + REG_OD) & BIT(offset));
+		break;
 	case PIN_CONFIG_DRIVE_STRENGTH:
 		val = get_drv_cur(mem, offset);
 		break;
@@ -497,6 +500,11 @@ static int eqbr_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
 			mask = BIT(offset);
 			/* the generic property has no argument */
 			val = 1;
+			break;
+		case PIN_CONFIG_DRIVE_PUSH_PULL:
+			mem += REG_OD;
+			mask = BIT(offset);
+			val = 0;
 			break;
 		case PIN_CONFIG_DRIVE_STRENGTH:
 			mem += REG_DRCC(offset / DRV_CUR_PINS);
