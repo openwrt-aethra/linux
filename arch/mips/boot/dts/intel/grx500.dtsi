@@ -150,6 +150,23 @@
 			clock-names = "freq", "asc";
 		};
 
+		/*
+		 * The second ASC. It shares the UART clock gate with asc0. Boards
+		 * use it for a peripheral chip rather than a console, and leave its
+		 * pins to the boot loader's default mux.
+		 */
+		asc1: serial@16700000 {
+			compatible = "lantiq,asc";
+			reg = <0x16700000 0x100000>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SHARED 76 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SHARED 78 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SHARED 79 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cgu GRX500_CLK_SSX4>, <&cgu GRX500_CLK_SSX4>;
+			clock-names = "freq", "asc";
+			status = "disabled";
+		};
+
 		pinctrl: pinctrl@16c80000 {
 			compatible = "intel,grx500-io", "intel,lgm-io";
 			reg = <0x16c80000 0x200>;
