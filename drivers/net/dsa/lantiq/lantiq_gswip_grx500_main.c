@@ -453,7 +453,9 @@ static int grx500_gphy_fw_init(struct gswip_priv *priv,
 	dma_addr_t fw_addr;
 	int err, i = 0;
 
-	if (of_device_is_compatible(gphy_fw_np, "intel,grx500a1x-gphy-fw"))
+	if (!of_property_read_string(gphy_fw_np, "firmware-name", &fw_name))
+		dev_dbg(dev, "GPHY firmware %s from the device tree\n", fw_name);
+	else if (of_device_is_compatible(gphy_fw_np, "intel,grx500a1x-gphy-fw"))
 		fw_name = "lantiq/grx500_phy11g_a11.bin";
 	else if (of_device_is_compatible(gphy_fw_np, "intel,grx500a2x-gphy-fw"))
 		fw_name = "lantiq/grx500_phy11g_a21.bin";
