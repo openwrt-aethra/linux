@@ -96,10 +96,10 @@ patternProperties:
       drive-strength: true
       slew-rate: true
       drive-open-drain: true
+      drive-push-pull: true
       output-enable: true
 
     required:
-      - function
       - groups
 
     additionalProperties: false
