@@ -10,6 +10,8 @@
 	compatible = "avm,fritz7590ax-v2", "intel,grx500";
 
 	aliases {
+		serial1 = &asc1;
+
 		led-boot = &led_power;
 		led-running = &led_power;
 		led-failsafe = &led_info_red;
@@ -122,4 +124,12 @@
 &sso {
 	intel,sso-shift-clk-frequency-hz = <3125000>;
 	intel,sso-update-rate-hz = <10>;
+};
+
+/*
+ * The ROM loader of the DECT base chip takes the chip's firmware over
+ * this UART. The chip's reset line is GPIO 0, its boot strap GPIO 35.
+ */
+&asc1 {
+	status = "okay";
 };
