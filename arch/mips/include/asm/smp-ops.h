@@ -104,4 +104,13 @@ static inline int register_cps_smp_ops(void)
 }
 #endif
 
+#if defined(CONFIG_MACH_INTEL_GRX500) && defined(CONFIG_MIPS_MT_SMP)
+int register_grx500_smp_ops(void);
+#else
+static inline int register_grx500_smp_ops(void)
+{
+	return -ENODEV;
+}
+#endif
+
 #endif /* __ASM_SMP_OPS_H */

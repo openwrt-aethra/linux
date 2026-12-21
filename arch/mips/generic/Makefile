@@ -14,3 +14,6 @@ obj-$(CONFIG_LEGACY_BOARD_OCELOT)	+= board-ocelot.o
 obj-$(CONFIG_MACH_INGENIC)			+= board-ingenic.o
 obj-$(CONFIG_VIRT_BOARD_RANCHU)		+= board-ranchu.o
 obj-$(CONFIG_MACH_REALTEK_RTL)		+= board-realtek.o
+ifdef CONFIG_MACH_INTEL_GRX500
+obj-$(CONFIG_MIPS_MT_SMP)		+= smp-grx500.o
+endif

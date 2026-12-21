@@ -715,11 +715,11 @@ config MACH_INTEL_GRX500
 	select SYS_HAS_CPU_MIPS32_R2
 	select SYS_SUPPORTS_32BIT_KERNEL
 	select SYS_SUPPORTS_BIG_ENDIAN
-	select SYS_SUPPORTS_MIPS_CPS
 	select SYS_SUPPORTS_MULTITHREADING
 	select SYS_SUPPORTS_ZBOOT
 	select UHI_BOOT
 	select USE_OF
+	select WEAK_ORDERING
 	help
 	  Intel (ex Lantiq) GRX350/GRX500 home gateway SoC with a MIPS
 	  interAptiv CPU cluster, used for example in the AVM FRITZ!Box 7590
