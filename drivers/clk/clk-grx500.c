@@ -95,6 +95,8 @@ static const struct grx500_gate_desc grx500_gates[] = {
 	{ GRX500_CLK_USB0, "grx500-usb0", GRX500_GATES1, 6 },
 	{ GRX500_CLK_SSO, "grx500-sso", GRX500_GATES1, 11 },
 	{ GRX500_CLK_EIP97, "grx500-eip97", GRX500_GATES1, 20 },
+	{ GRX500_CLK_TDM, "grx500-tdm", GRX500_GATES1, 25,
+	  CLK_IGNORE_UNUSED },
 	{ GRX500_CLK_GATE_PAE, "grx500-gate-pae", GRX500_GATES1, 26,
 	  CLK_IGNORE_UNUSED },
 	{ GRX500_CLK_USB1, "grx500-usb1", GRX500_GATES1, 27 },
