@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Grische <github@grische.xyz>
+/*
+ * AVM FRITZ!Box boards on the Intel/Lantiq GRX350/GRX500 (xRX500) SoCs: what
+ * all of them have in common. Not tested with this device tree.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "grx500.dtsi"
+
+/ {
+	aliases {
+		serial0 = &asc0;
+	};
+
+	chosen {
+		/*
+		 * Without any arguments here, the kernel would use the ones of
+		 * the boot loader, which are made for the vendor firmware.
+		 */
+		bootargs = "console=ttyLTQ0,115200";
+		stdout-path = "serial0:115200n8";
+	};
+
+	reserved-memory {
+		/* Owned by the boot loader of the other CPU */
+		cpunet@2dfc0000 {
+			reg = <0x2dfc0000 0x40000>;
+			no-map;
+		};
+
+		bootcore@2e000000 {
+			reg = <0x2e000000 0x2000000>;
+			no-map;
+		};
+	};
+};
+
+&eth {
+	status = "okay";
+};
+
+&gswip {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			phy-mode = "internal";
+			ethernet = <&eth>;
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+
+		/* The sockets are in the opposite order of the ports */
+		port@2 {
+			reg = <2>;
+			label = "lan4";
+			phy-mode = "internal";
+			phy-handle = <&gphy2>;
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan3";
+			phy-mode = "internal";
+			phy-handle = <&gphy3>;
+		};
+
+		port@4 {
+			reg = <4>;
+			label = "lan2";
+			phy-mode = "internal";
+			phy-handle = <&gphy4>;
+		};
+
+		port@5 {
+			reg = <5>;
+			label = "lan1";
+			phy-mode = "internal";
+			phy-handle = <&gphy5>;
+		};
+	};
+};
+
+&gphy_fw {
+	compatible = "intel,grx500a2x-gphy-fw", "lantiq,gphy-fw";
+};
+
+/* The WAN PHY, only used by the GRX550 boards */
+&gphy6 {
+	status = "disabled";
+};
+
+&gphy6_fw {
+	status = "disabled";
+};
+
+&nand_flash {
+	nand-ecc-mode = "on-die";
+};
+
+&pcie0 {
+	reset-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&pcie0_msi {
+	status = "okay";
+};
+
+&pcie1 {
+	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&pcie1_msi {
+	status = "okay";
+};
+
+&pcie2 {
+	reset-gpios = <&gpio0 16 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&pcie2_msi {
+	status = "okay";
+};

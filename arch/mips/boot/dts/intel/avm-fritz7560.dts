@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Grische <github@grische.xyz>
+// Not tested with this device tree.
+/dts-v1/;
+
+#include "avm-fritzbox.dtsi"
+
+/ {
+	model = "AVM FRITZ!Box 7560";
+	compatible = "avm,fritz7560", "intel,grx500";
+
+	aliases {
+		led-boot = &led_power;
+		led-running = &led_power;
+		led-failsafe = &led_info_red;
+		led-upgrade = &led_info;
+	};
+
+	memory@20000000 {
+		device_type = "memory";
+		reg = <0x20000000 0x10000000>;
+	};
+
+	reserved-memory {
+		/* What the boot loader of AVM keeps for itself */
+		avm-reserved@20100000 {
+			reg = <0x20100000 0x400000>;
+			no-map;
+		};
+
+		/* Low enough to survive a recovery image loaded into the RAM */
+		ramoops@23700000 {
+			compatible = "ramoops";
+			reg = <0x23700000 0x100000>;
+			record-size = <0x4000>;
+			console-size = <0x80000>;
+			mem-type = <1>;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-dect {
+			label = "dect";
+			linux,code = <KEY_PHONE>;
+			gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio1 4 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-fon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "fon";
+			gpios = <&gpio0 18 GPIO_ACTIVE_LOW>;
+		};
+
+		led-dect {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "dect";
+			gpios = <&gpio0 3 GPIO_ACTIVE_LOW>;
+		};
+
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
+		};
+
+		led_info: led-info {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "info";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+		};
+
+		led_info_red: led-info-red {
+			color = <LED_COLOR_ID_RED>;
+			function = "info";
+			gpios = <&gpio1 2 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	usb_vbus: regulator-usb-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+/* Keep the DECT chip in reset, there is no driver for it */
+&gpio0 {
+	dect-reset-hog {
+		gpio-hog;
+		gpios = <10 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "dect-reset";
+	};
+};
+
+&nand_flash {
+	/*
+	 * The layout of the boot loader. Its own partition and the one with the
+	 * MAC addresses and the serial number must never be written.
+	 */
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "urlader";
+			reg = <0x0 0x100000>;
+			read-only;
+		};
+
+		partition@100000 {
+			label = "nand-tffs";
+			reg = <0x100000 0x400000>;
+			read-only;
+		};
+
+		partition@500000 {
+			label = "kernel0";
+			reg = <0x500000 0x800000>;
+		};
+
+		partition@d00000 {
+			label = "kernel1";
+			reg = <0xd00000 0x800000>;
+		};
+
+		partition@1500000 {
+			label = "ubi";
+			reg = <0x1500000 0x6b00000>;
+		};
+	};
+};
+
+/* The 2.4 GHz radio has no calibration EEPROM */
+&pcie1 {
+	pcie@0 {
+		reg = <0 0 0 0 0>;
+		device_type = "pci";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi@0,0 {
+			compatible = "pci168c,abcd";
+			reg = <0 0 0 0 0>;
+			qca,no-eeprom;
+		};
+	};
+};
+
+/* The driver of the DSL chip behind this port already writes big-endian data */
+&pcie2 {
+	intel,no-inbound-swap;
+};
+
+&pcie2_msi {
+	intel,no-inbound-swap;
+};
+
+&usb1 {
+	vbus-supply = <&usb_vbus>;
+	status = "okay";
+};
