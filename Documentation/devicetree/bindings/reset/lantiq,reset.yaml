@@ -15,9 +15,13 @@ description: |
 
 properties:
   compatible:
-    enum:
-      - lantiq,danube-reset
-      - lantiq,xrx200-reset
+    oneOf:
+      - enum:
+          - lantiq,danube-reset
+          - lantiq,xrx200-reset
+      - items:
+          - const: intel,grx500-reset
+          - const: lantiq,xrx200-reset
 
   reg:
     description: |
