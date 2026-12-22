@@ -23,6 +23,13 @@ properties:
       - items:
           - enum:
               - aethra,bg8542ew
+              - avm,fritz7560
+              - avm,fritz7580
+              - avm,fritz7583-vdsl
+              - avm,fritz7590
+              - avm,fritz7590ax
+              - avm,fritz7590ax-v2
+              - intel,easy350-anywan
           - const: intel,grx500
 
 additionalProperties: true
