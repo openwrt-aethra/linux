@@ -550,6 +550,19 @@ config IMX_INTMUX
 	help
 	  Support for the i.MX INTMUX interrupt multiplexer.
 
+config INTEL_GRX500_MSI_PIC
+	bool "Intel GRX500 PCIe MSI controller"
+	depends on MACH_INTEL_GRX500 || COMPILE_TEST
+	depends on OF && PCI_MSI
+	default MACH_INTEL_GRX500
+	select IRQ_DOMAIN_HIERARCHY
+	select IRQ_MSI_LIB
+	help
+	  Support for the MSI controllers next to the PCIe root complexes of the
+	  Intel GRX500 (xRX500) SoCs. They turn the writes of a card into pulses
+	  on lines of the interrupt controller. Without this the cards use their
+	  INTx interrupt.
+
 config IMX_MU_MSI
 	tristate "i.MX MU used as MSI controller"
 	depends on OF && HAS_IOMEM

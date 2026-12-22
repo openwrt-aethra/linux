@@ -12565,6 +12565,7 @@ F:	arch/mips/configs/grx500_defconfig
 F:	arch/mips/generic/*-grx500.c
 F:	arch/mips/include/asm/mach-grx500/
 F:	drivers/clk/clk-grx500.c
+F:	drivers/irqchip/irq-intel-grx500-msi.c
 F:	drivers/thermal/grx500_thermal.c
 F:	drivers/watchdog/grx500_wdt.c
 F:	include/dt-bindings/clock/intel,grx500-cgu.h
