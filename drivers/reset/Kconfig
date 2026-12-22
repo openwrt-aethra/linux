@@ -158,9 +158,10 @@ config RESET_K230
 
 config RESET_LANTIQ
 	bool "Lantiq XWAY Reset Driver" if COMPILE_TEST
-	default SOC_TYPE_XWAY
+	default SOC_TYPE_XWAY || MACH_INTEL_GRX500
 	help
-	  This enables the reset controller driver for Lantiq / Intel XWAY SoCs.
+	  This enables the reset controller driver for Lantiq / Intel XWAY SoCs
+	  and for the Intel GRX500.
 
 config RESET_LPC18XX
 	bool "LPC18xx/43xx Reset Driver" if COMPILE_TEST
