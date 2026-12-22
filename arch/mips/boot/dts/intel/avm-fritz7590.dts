@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Grische <github@grische.xyz>
+// Not tested with this device tree.
+/dts-v1/;
+
+#include "avm-fritzbox-grx550.dtsi"
+
+/ {
+	model = "AVM FRITZ!Box 7590";
+	compatible = "avm,fritz7590", "intel,grx500";
+
+	aliases {
+		led-boot = &led_power;
+		led-running = &led_power;
+		led-failsafe = &led_info_red;
+		led-upgrade = &led_info;
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-dect {
+			label = "dect";
+			linux,code = <KEY_PHONE>;
+			gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+		};
+
+		button-connect {
+			label = "connect";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-ambient {
+			color = <LED_COLOR_ID_WHITE>;
+			function = "ambient";
+			gpios = <&sso 0 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_info: led-info {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "info";
+			gpios = <&sso 2 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_info_red: led-info-red {
+			color = <LED_COLOR_ID_RED>;
+			function = "info";
+			gpios = <&sso 3 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_wlan: led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&sso 4 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-fon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "fon";
+			gpios = <&sso 5 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-connect {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "connect";
+			gpios = <&sso 6 GPIO_ACTIVE_HIGH>;
+		};
+
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&sso 7 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+	};
+};
+
+&nand_flash {
+	/*
+	 * The layout of the boot loader. Its own partition and the one with the
+	 * MAC addresses and the serial number must never be written.
+	 */
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "urlader";
+			reg = <0x0 0x100000>;
+			read-only;
+		};
+
+		partition@100000 {
+			label = "nand-tffs";
+			reg = <0x100000 0x400000>;
+			read-only;
+		};
+
+		partition@500000 {
+			label = "kernel0";
+			reg = <0x500000 0x800000>;
+		};
+
+		partition@d00000 {
+			label = "kernel1";
+			reg = <0xd00000 0x800000>;
+		};
+
+		partition@1500000 {
+			label = "ubi";
+			reg = <0x1500000 0x1eb00000>;
+		};
+	};
+};

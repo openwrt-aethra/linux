@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Grische <github@grische.xyz>
+/*
+ * AVM FRITZ!Box boards on the GRX550: the WAN port on the fifth internal PHY,
+ * both USB ports and the LEDs behind the shift register. Not tested with this
+ * device tree.
+ */
+
+#include "avm-fritzbox.dtsi"
+
+/ {
+	memory@20000000 {
+		device_type = "memory";
+		/* Only the first 256 MiB are used without CONFIG_HIGHMEM */
+		reg = <0x20000000 0x20000000>;
+	};
+
+	reserved-memory {
+		ramoops@20100000 {
+			compatible = "ramoops";
+			reg = <0x20100000 0x100000>;
+			record-size = <0x4000>;
+			console-size = <0x80000>;
+			mem-type = <1>;
+		};
+
+		/* The rest of what the boot loader of AVM keeps for itself */
+		avm-reserved@20200000 {
+			reg = <0x20200000 0x300000>;
+			no-map;
+		};
+
+		/* Seed buffer shared with the other CPU */
+		shm-rng-seed@3dfb0000 {
+			reg = <0x3dfb0000 0x1000>;
+			no-map;
+		};
+	};
+
+	/* One enable line for both ports */
+	usb_vbus: regulator-usb-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio1 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+/* The front panel is dark while this line is not driven */
+&gpio1 {
+	led-enable-hog {
+		gpio-hog;
+		gpios = <11 GPIO_ACTIVE_LOW>;
+		output-high;
+		line-name = "led-enable";
+	};
+};
+
+&sso {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sso_pins>;
+	ngpios = <8>;
+	intel,sso-update-rate-hz = <250000>;
+	status = "okay";
+};
+
+&eth_wan {
+	status = "okay";
+};
+
+&gphy6 {
+	status = "okay";
+};
+
+&gphy6_fw {
+	status = "okay";
+};
+
+&gswip_r {
+	dsa,member = <1 0>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			phy-mode = "internal";
+			ethernet = <&eth_wan>;
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+
+		port@f {
+			reg = <15>;
+			label = "wan";
+			phy-mode = "internal";
+			phy-handle = <&gphy6>;
+		};
+	};
+};
+
+&usb0 {
+	vbus-supply = <&usb_vbus>;
+	status = "okay";
+};
+
+&usb1 {
+	vbus-supply = <&usb_vbus>;
+	status = "okay";
+};
