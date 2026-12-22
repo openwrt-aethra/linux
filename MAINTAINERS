@@ -12555,6 +12555,7 @@ M:	rw-r-r-0644 <rw-r-r-0644@proton.me>
 L:	linux-mips@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/clock/intel,grx500-cgu.yaml
+F:	Documentation/devicetree/bindings/interrupt-controller/intel,grx500-msi-pic.yaml
 F:	Documentation/devicetree/bindings/mfd/intel,grx500-chiptop.yaml
 F:	Documentation/devicetree/bindings/mips/intel,grx500.yaml
 F:	Documentation/devicetree/bindings/thermal/intel,grx500-thermal.yaml
