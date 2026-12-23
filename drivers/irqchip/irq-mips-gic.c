@@ -86,6 +86,13 @@ static int __gic_with_next_online_cpu(int prev)
 	if (mips_cm_present())
 		mips_cm_lock_other_cpu(cpu, CM_GCR_Cx_OTHER_BLOCK_LOCAL);
 
+	/*
+	 * Before CM 3.5 the CM does not redirect accesses to the GIC, which
+	 * has its own register to select the VP(E) of its other region.
+	 */
+	if (mips_cm_revision() < CM_REV_CM3_5)
+		write_gic_vl_other(mips_cm_vp_id(cpu));
+
 	return cpu;
 }
 
