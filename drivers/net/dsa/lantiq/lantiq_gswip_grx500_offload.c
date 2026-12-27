@@ -372,7 +372,7 @@ static const struct rhashtable_params grx500_flow_key_params = {
  */
 static bool grx500_is_ap(const struct net_device *dev)
 {
-#if IS_ENABLED(CONFIG_CFG80211)
+#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
 	return dev->ieee80211_ptr &&
 	       dev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP;
 #else
